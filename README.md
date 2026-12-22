@@ -4,9 +4,23 @@
 
 ## 在服务器 A 部署
 
-准备一台 Debian 12/13 或 Ubuntu 22.04/24.04 主机，使用 AMD64 或 ARM64 CPU。安装 Docker Engine、Compose v2（支持 `--wait`）、OpenSSL 和 Bash。准备一个域名，将其 A 记录指向 A。有 AAAA 记录时确认 IPv6 同样可达。允许外部访问 A 的 TCP 80 和 443，预留这两个端口给 Caddy，并允许 WebSocket 长连接。
+准备一台 Debian 12/13 或 Ubuntu 22.04/24.04 主机（AMD64 或 ARM64）。将面板域名的 A 记录指向服务器 A 的公网 IPv4 地址。如果配置了 AAAA 记录，请确认 IPv6 同样可达。确保 TCP 80 和 443 端口未被占用且允许公网访问，并允许 WebSocket 长连接。
 
-将 Linux 发行包和 SHA256SUMS 上传到 A 的同一目录。用自己的域名替换示例域名。
+### 一键安装
+
+**仅在服务器 A 执行。** 确认已安装 `curl`，用 root 登录后运行以下命令。使用普通账号时，将末尾的 `| bash` 改为 `| sudo bash`。
+
+```bash
+curl -fsSL https://github.com/Missganggang/NodeProxy/releases/download/v0.1.0/install-panel.sh | bash
+```
+
+按提示输入已解析的面板域名，例如 `panel.example.com`，无需填写 `https://`、端口或路径。脚本会校验安装包的 SHA-256，按需安装 Docker 和 Compose，并将主控部署到 `/opt/nodeproxy-panel`。使用同一域名重复执行会保留已有配置。
+
+安装成功后，打开终端显示的面板网址，使用 `admin` 和随机初始密码登录。接入 B、C、D 时，请在面板「服务器管理」中为每台服务器单独生成安装命令。
+
+### 手动安装
+
+如需手动部署，先安装 Docker Engine、Compose v2（支持 `--wait`）、OpenSSL 和 Bash。从 [GitHub Releases v0.1.0](https://github.com/Missganggang/NodeProxy/releases/tag/v0.1.0) 下载 `NodeProxy-0.1.0-linux.tar.gz` 和 `SHA256SUMS`，上传到 A 的同一目录。用自己的域名替换示例域名。
 
 ```bash
 grep 'linux.tar.gz$' SHA256SUMS | sha256sum -c -
@@ -15,7 +29,11 @@ cd NodeProxy
 sudo bash deploy.sh panel.example.com
 ```
 
-首次运行会生成权限为 0600 的 `.env`，启动 PostgreSQL、主控和 Caddy，并显示初始管理员 admin 的随机密码。安装会拉取基础镜像。证书签发完成后，在浏览器访问自己的 HTTPS 域名。初次登录后请修改密码、绑定两步验证，并单独保管主密钥和验证器恢复资料。密码修改以数据库为准。
+### 首次登录与维护
+
+两种安装方式都会生成权限为 0600 的 `.env`，启动 PostgreSQL、主控和 Caddy，并显示管理员 `admin` 的随机初始密码。证书签发完成后，在浏览器访问面板的 HTTPS 域名。初次登录后请修改密码、绑定两步验证，并单独保管主密钥和验证器恢复资料。密码修改以数据库为准。
+
+执行以下维护命令前，请先进入部署目录。一键安装使用 `cd /opt/nodeproxy-panel`，手动安装则进入解压后的 `NodeProxy` 目录。
 
 - 重新运行 `sudo bash deploy.sh` 会使用原配置。若首次安装中断，可用 `sudo grep '^NP_ADMIN_PASSWORD=' .env` 查看初始密码。
 - `sudo docker compose ps` 查看服务状态，`sudo docker compose logs --tail 100 panel caddy` 检查启动、域名和证书问题。
