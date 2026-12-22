@@ -1,4 +1,4 @@
-# NodeProxy 0.1.0
+# NodeProxy 0.1.1
 
 用于集中管理自有及经授权的 Linux 服务器。主控 A 提供中文网页、PostgreSQL 数据库、安装包和 HTTPS 入口。每台节点服务器通过 Rust Agent 主动连接 A，使用本机 gRPC 管理 Xray-core。一次批量操作只涉及一台服务器。首版提供管理员代开通、手工记账和客户订阅。
 
@@ -6,25 +6,27 @@
 
 准备一台 Debian 12/13 或 Ubuntu 22.04/24.04 主机（AMD64 或 ARM64）。将面板域名的 A 记录指向服务器 A 的公网 IPv4 地址。如果配置了 AAAA 记录，请确认 IPv6 同样可达。确保 TCP 80 和 443 端口未被占用且允许公网访问，并允许 WebSocket 长连接。
 
-### 一键安装
+### 一键安装或从 v0.1.0 升级
 
 **仅在服务器 A 执行。** 确认已安装 `curl`，用 root 登录后运行以下命令。使用普通账号时，将末尾的 `| bash` 改为 `| sudo bash`。
 
 ```bash
-curl -fsSL https://github.com/Missganggang/NodeProxy/releases/download/v0.1.0/install-panel.sh | bash
+curl -fsSL https://github.com/Missganggang/NodeProxy/releases/download/v0.1.1/install-panel.sh | bash
 ```
 
 按提示输入已解析的面板域名，例如 `panel.example.com`，无需填写 `https://`、端口或路径。脚本会校验安装包的 SHA-256，按需安装 Docker 和 Compose，并将主控部署到 `/opt/nodeproxy-panel`。使用同一域名重复执行会保留已有配置。
 
-安装成功后，打开终端显示的面板网址，使用 `admin` 和随机初始密码登录。接入 B、C、D 时，请在面板「服务器管理」中为每台服务器单独生成安装命令。
+首次安装成功后，打开终端显示的面板网址，使用 `admin` 和随机初始密码登录。接入 B、C、D 时，请在面板「服务器管理」中为每台服务器单独生成安装命令。
+
+**原来通过 v0.1.0 一键命令安装的主控**，请先在「系统设置」备份，异地保存备份和原 `.env`，再在 A 执行上面的命令。脚本会备份原程序文件，沿用已有域名、`.env`、数据库卷和 `backups/`，重建主控期间面板会短暂断开。手动安装的主控请按下文「备份、恢复与升级」操作。已有节点可继续运行，旧版用过的一次性令牌无法恢复，升级后从原服务器详情复制一次新的永久命令即可。
 
 ### 手动安装
 
-如需手动部署，先安装 Docker Engine、Compose v2（支持 `--wait`）、OpenSSL 和 Bash。从 [GitHub Releases v0.1.0](https://github.com/Missganggang/NodeProxy/releases/tag/v0.1.0) 下载 `NodeProxy-0.1.0-linux.tar.gz` 和 `SHA256SUMS`，上传到 A 的同一目录。用自己的域名替换示例域名。
+如需手动部署，先安装 Docker Engine、Compose v2（支持 `--wait`）、OpenSSL 和 Bash。从 [GitHub Releases v0.1.1](https://github.com/Missganggang/NodeProxy/releases/tag/v0.1.1) 下载 `NodeProxy-0.1.1-linux.tar.gz` 和 `SHA256SUMS`，上传到 A 的同一目录。用自己的域名替换示例域名。
 
 ```bash
 grep 'linux.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf NodeProxy-0.1.0-linux.tar.gz
+tar -xzf NodeProxy-0.1.1-linux.tar.gz
 cd NodeProxy
 sudo bash deploy.sh panel.example.com
 ```
@@ -37,13 +39,13 @@ sudo bash deploy.sh panel.example.com
 
 - 重新运行 `sudo bash deploy.sh` 会使用原配置。若首次安装中断，可用 `sudo grep '^NP_ADMIN_PASSWORD=' .env` 查看初始密码。
 - `sudo docker compose ps` 查看服务状态，`sudo docker compose logs --tail 100 panel caddy` 检查启动、域名和证书问题。
-- 仅运行一个主控实例。不要将数据库、8080 或 Xray 管理端口发布到互联网。建议在边缘代理限制管理页面及 /api/ 的来源，保留节点使用的 /agent、/install.sh、/packages/ 和客户使用的 /sub/。
+- 仅运行一个主控实例。不要将数据库、8080 或 Xray 管理端口发布到互联网。建议在边缘代理限制管理页面及 /api/ 的来源，保留节点使用的 /agent、/agent/enroll、/install.sh、/packages/ 和客户使用的 /sub/。
 - 主控容器内置前端和两套已编译的节点包。更换包或更新前端后重新构建主控镜像。
 
 ## 接入 B、C、D
 
-1. 在「服务器管理」添加一台主机，填写可直接访问的公网 IP、名称、端口区间、分组和备注。每台主机单独注册。目前以公网地址和实际监听端口一一对应的机器为目标。
-2. 选定该服务器，点击「生成安装命令」，复制并在这台机器执行。需要 curl 和 root 或 sudo 权限。命令含 15 分钟有效的单次令牌，生成新命令会作废旧令牌。不要公开命令或把它写进公共脚本。
+1. 在「服务器管理」添加一台主机，填写公网 IP、名称、端口区间、分组和备注。建议在首次交付前填入固定的「连接域名」，如 `hk01.example.com`，只填主机名。留空时使用 IP。每台主机单独注册。
+2. 选中服务器，点击「安装与迁移命令」，复制并在目标主机执行。需要 curl 和 root 或 sudo 权限。**同一条命令永久有效，可多次复制、重新安装或迁移，直到管理员重置。** 每台服务器的命令独立，请勿在多台机器上同时执行同一条命令。
 3. 也可选择「SSH 自动安装」。确保 A 能访问该机器的 SSH 端口。用云厂商控制台核对相应主机公钥的 SHA256 指纹后，输入密码或未加密的 OpenSSH 私钥。支持 root 和具备免密 sudo 权限的账号。凭据仅在安装请求期间使用，不存入数据库。已有主机指纹变化时会拒绝连接。
 4. 安装器检查系统、架构、现有服务及 10085 端口，校验安装包摘要，启动两个 systemd 服务。检测到现有 3x-ui 或 Xray 时会退出。不会导入旧客户、覆盖旧服务或自动更改防火墙。已注册的机器可直接重新启动服务。
 5. B、C、D 需要能访问 A 的 TCP 443、域名解析服务以及借用站点。只为客户开放实际使用的业务 TCP 端口。云安全组和本机防火墙都需要检查。Agent 通过 WSS 主动连接 A，无需额外开放管理端口。
@@ -55,7 +57,17 @@ sudo systemctl status nodeproxy-agent nodeproxy-xray
 sudo journalctl -u nodeproxy-agent -u nodeproxy-xray -n 80 --no-pager
 ```
 
-若注册令牌过期，可在主控重新生成该机器的命令并再次运行。请妥善保护 /etc/nodeproxy/agent.env 及 /var/lib/nodeproxy-agent。主控和 Agent 数据均加密保存。节点身份凭据和主控主密钥分开保管。不要将 Agent 数据库或身份文件复制到另一台使用中的机器。
+**请像保管管理员密码一样保管安装命令。** 持有者可以接管该机的全部线路。避免将命令留在共享终端历史、日志或工单中，不要发给客户。泄露时立即在「安装与迁移命令」中点击「重置安装命令」，核对当前机器和审计记录。重置会取消尚未完成的申请并作废旧命令，已接入的机器仍使用自己的设备密钥。若已被接管，请用新命令接回可信主机，并更换可能泄露的线路凭据。请保护 `/etc/nodeproxy/agent.env` 和 `/var/lib/nodeproxy-agent`，不要复制设备身份和数据库到另一台机器。
+
+## 更换节点服务器并保持二维码不变
+
+连接域名用于客户链接、二维码、CSV 和订阅。REALITY 借用站点单独设置，默认仍是 `www.apple.com`。在 Cloudflare 将连接域名设为[仅 DNS（灰色云朵）](https://developers.cloudflare.com/dns/proxy-status/)，并把 A 或 AAAA 记录指向当前服务器。「检查 DNS 解析」只核对主控查到的地址是否与填写的公网 IP 一致，无法读取 Cloudflare 后台开关。请检查是否残留指向旧机的其他地址记录。
+
+1. 迁移前确认客户链接已使用固定域名。旧二维码里写死的 IP 无法自动改成域名，可在「编辑资料」补填域名后让客户刷新订阅或重新导入一次。提前降低 [DNS TTL](https://developers.cloudflare.com/dns/manage-dns-records/reference/ttl/)，等原 TTL 过去再切换。
+2. 在新机放行原业务端口，执行**原服务器**的永久命令。无需新增服务器或重建节点。主控把原端口、UUID、REALITY 密钥和用量等下发到新机。新机成功加载配置后才接管，端口冲突时原机保持接入，解决冲突后重跑命令。
+3. 在面板确认显示「已迁移」，核对新公网 IP、端口和实际客户端连接。默认 Caddy 使用连接来源推断新 IP。经过 NAT、其他反向代理或使用双栈时，若与客户端应连接的地址不符，请在「编辑资料」更正 IP。自建反代应覆盖客户端提交的 `X-Real-IP`。
+4. 将**同一连接域名**的 DNS 记录改到新 IP，保持仅 DNS。核对解析后用原二维码实测。只换 IP 并保持域名和线路参数不变时，二维码内容和订阅地址保持不变。
+5. 旧机重连不会抢回管理权，但会按缓存继续服务，切换后旧机上的流量不会再汇入主控。待缓存更新、旧连接结束后，在**旧机**运行 `sudo systemctl disable --now nodeproxy-agent.service nodeproxy-xray.service`。DNS 缓存和长连接可能延迟切换。
 
 ## 批量开通与客户交付
 
@@ -117,16 +129,17 @@ cargo run --locked --bin panel
 | POST /api/v1/action | 通过 op 字段执行 preview、create、edit、enable、disable、renew 等操作 |
 | POST /api/v1/logout | 撤销当前会话 |
 | GET /sub/令牌 | 按客户读取已同步的有效节点 |
-| WSS /agent | Agent 注册、配置同步、预检和心跳 |
+| POST /agent/enroll | 安装器使用永久命令申请接入设备，检查通过后再切换 |
+| WSS /agent | 设备认证、配置同步、预检和心跳 |
 | GET /health | 主控存活检查 |
 
 管理接口要求 X-NodeProxy 请求头，写入使用 JSON。创建流程先提交 preview，再以相同参数、返回的 ports 和新的 UUID 请求编号 rid 提交 create。单机最近 100 个任务可按 rid 去重。完整调用示例见 tests/smoke.mjs。
 
-集成测试仅使用专用空数据库。准备 Xray-core v26.12.22 可执行文件，设置 XRAY_BIN、TEST_DATABASE_URL、TEST_KEY（64 个十六进制字符）和 TEST_PASSWORD（至少 12 位），执行 `node tests/smoke.mjs`。使用新的 TEST_WORKDIR 可隔离每套环境。可选的 TEST_RESTORE_DB 必须指向另一套可覆盖的测试数据库。测试启动两个回环地址上的 Agent 和核心，以及一个独立 Xray 客户端。仅在测试配置中允许访问本机回显服务。测试会访问默认借用站点。
+集成测试仅使用专用空数据库。准备 Xray-core v26.12.22 可执行文件，设置 XRAY_BIN、TEST_DATABASE_URL、TEST_KEY（64 个十六进制字符）和 TEST_PASSWORD（至少 12 位），执行 `node tests/smoke.mjs`。使用新的 TEST_WORKDIR 可隔离每套环境。可选的 TEST_RESTORE_DB 必须指向另一套可覆盖的测试数据库。测试在本机回环地址启动原机、另一台独立服务器和迁移目标机的 Agent 与核心，另有一个 Xray 客户端。仅在测试配置中允许访问本机回显服务。测试会访问默认借用站点。
 
 ## 已知边界
 
-- 发行前在 Windows 上使用真实 PostgreSQL 和 Xray-core 完成了双 Agent、100 条入站、REALITY 客户端转发、用量、限额、续费、权限、订阅、重启与恢复测试。SSH 使用模拟主机验证认证和冲突处理。Linux AMD64/ARM64 已交叉编译，尚未在真实 Linux 主机上验证 Docker、systemd、自动证书、云防火墙或公网接入。先用一台新机器小批试运行。
+- 发行前在 Windows 上使用真实 PostgreSQL 和 Xray-core 完成了 100 条入站、REALITY 客户端转发、用量、限额、续费、权限、订阅、重启与恢复测试。迁移测试覆盖端口冲突、100 条链接一致性、用量与订阅保留、旧机重连和安装命令重置。SSH 使用模拟主机验证认证和冲突处理。Linux AMD64/ARM64 已交叉编译，尚未在真实 Linux 主机上验证 Docker、systemd、自动证书、云防火墙或公网接入。先用一台新机器小批试运行。
 - 额度检查按采样周期执行，超额和跨重启未采样流量存在误差。停用移除入站、阻止新连接，已有长连接的断开时间取决于核心。在线 IP 是近期活动记录。未提供严格设备数限制或支付级精确计费。
 - 当前采用单主控、加密记录和内存缓存。每次同步按服务器保存，尚未完成 100 台服务器同时在线的负载测试、跨主控容灾和独立安全审计。
 - 高级出站分流、在线支付、客户登录、代理商、机器人通知和 3x-ui 数据迁移不在本版内。不要直接接管运行中的旧机器。

@@ -12,6 +12,7 @@ pub struct Input {
     note: String,
     group: String,
     host: String,
+    connect_domain: Option<String>,
     lo: u16,
     hi: u16,
     count: usize,
@@ -203,10 +204,16 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
             s.lines.iter().all(|l| l.port >= v.lo && l.port <= v.hi),
             "范围不能排除已有节点"
         );
-        ensure!(s.key.is_empty() || host == s.host, "已注册机器不可更换 IP");
+        if let Some(domain) = &v.connect_domain {
+            s.connect_domain = if domain.trim().is_empty() {
+                String::new()
+            } else {
+                normalize_site(domain)?
+            };
+        }
         if s.host != host {
             s.pin.clear();
-            s.code.clear();
+            s.checks.clear();
         }
         s.name = label(&v.name)?.into();
         s.host = host;
@@ -224,8 +231,30 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
         .get(&v.server)
         .context("请先选择一台服务器")?
         .clone();
-    if matches!(op, "ticket" | "pin" | "ssh") {
-        ensure!(admin && s.key.is_empty(), "仅管理员可为未注册机器安装");
+    if op == "domain-check" {
+        ensure!(admin && !s.connect_domain.is_empty(), "请先设置连接域名");
+        drop(d);
+        let hosts = timeout(
+            Duration::from_secs(6),
+            tokio::net::lookup_host((s.connect_domain.as_str(), 443)),
+        )
+        .await
+        .context("DNS 查询超时")?
+        .context("域名未解析，请检查 DNS 记录")?;
+        let expected = s.host.parse::<std::net::IpAddr>()?;
+        let ips: std::collections::BTreeSet<_> = hosts.map(|a| a.ip().to_canonical()).collect();
+        ensure!(
+            ips.len() == 1 && ips.contains(&expected.to_canonical()),
+            "解析地址与服务器 IP 不一致，请检查灰色云朵、A / AAAA 记录和 DNS 缓存"
+        );
+        return Ok(json!({"ip":s.host}));
+    }
+    if matches!(op, "ticket" | "rotate-ticket" | "pin" | "ssh") {
+        ensure!(admin, "仅管理员可安装或迁移服务器");
+        ensure!(
+            s.key.is_empty() || matches!(op, "ticket" | "rotate-ticket"),
+            "已注册服务器请使用安装命令迁移"
+        );
         if op == "pin" {
             ensure!(v.port > 0, "端口无效");
             drop(d);
@@ -236,7 +265,7 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
             );
             return Ok(json!({"pin":pin}));
         }
-        let ticket = s.ticket()?;
+        let ticket = s.ticket(op == "rotate-ticket");
         if op == "ssh" {
             ensure!(
                 v.port > 0
@@ -258,9 +287,10 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
             tokio::spawn(nodes::install(a.clone(), s, cred, ticket));
             return Ok(ok);
         }
+        // Pass the secret on stdin, keeping it out of sudo logs and bash's argv.
         let cmd = format!(
-            "curl -fsSL {}/install.sh | $([ \"$(id -u)\" = 0 ] || echo sudo) bash -s -- --id {} --token {}",
-            a.url, s.id, ticket
+            "(echo 'set -- --id {} --token {}'; curl -fsSL {}/install.sh || echo 'exit 1') | $([ \"$(id -u)\" = 0 ] || echo sudo) bash -s",
+            s.id, ticket, a.url
         );
         a.commit(&mut d, Some(s), None, Some((&user, op, "")))
             .await?;

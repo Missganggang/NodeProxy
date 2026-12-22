@@ -8,12 +8,18 @@ pub struct Server {
     pub id: String,
     pub name: String,
     pub host: String,
+    pub connect_domain: String,
     pub group: String,
     pub note: String,
     pub lo: u16,
     pub hi: u16,
+    // Older backups may contain an unredeemed v0.1.0 ticket hash.
     pub code: String,
     pub until: i64,
+    // Stored only inside the encrypted record. Never included in summaries or node configs.
+    pub install_token: String,
+    pub candidate: String,
+    pub candidate_host: String,
     pub key: String,
     pub pin: String,
     pub install: String,
@@ -37,6 +43,7 @@ impl Server {
     pub fn config(&self) -> Config {
         Config {
             rev: self.rev,
+            handoff: String::new(),
             lines: self.lines.clone(),
             baseline: self.report.usage.clone(),
         }
@@ -44,13 +51,28 @@ impl Server {
     pub fn online(&self) -> bool {
         self.seen > now() - 35
     }
-    pub fn ticket(&mut self) -> Result<String> {
-        ensure!(self.key.is_empty(), "服务器已经注册");
-        let ticket = token();
-        self.code = hash(&ticket);
-        self.until = now() + 900;
-        self.install = "待注册".into();
-        Ok(ticket)
+    pub fn endpoint(&self) -> &str {
+        if self.connect_domain.is_empty() {
+            &self.host
+        } else {
+            &self.connect_domain
+        }
+    }
+    pub fn ticket(&mut self, rotate: bool) -> String {
+        if rotate || self.install_token.is_empty() {
+            self.install_token = token();
+            self.code.clear();
+            self.until = 0;
+            self.candidate.clear();
+            self.candidate_host.clear();
+            self.install = if self.key.is_empty() {
+                "待注册"
+            } else {
+                "已注册"
+            }
+            .into();
+        }
+        self.install_token.clone()
     }
     pub fn summary(&self) -> Value {
         let usage = &self.report.usage;
@@ -90,7 +112,7 @@ impl Server {
                 Some(json!({"name":l.name,"message":msg}))
             })
             .collect();
-        json!({"id":self.id,"name":self.name,"host":self.host,"group":self.group,"note":self.note,"lo":self.lo,"hi":self.hi,
+        json!({"id":self.id,"name":self.name,"host":self.host,"connect_domain":self.connect_domain,"group":self.group,"note":self.note,"lo":self.lo,"hi":self.hi,
  "online":online,"seen":self.seen,"registered":!self.key.is_empty(),"install":self.install,"count":self.lines.len(),
  "users":users,"used":used,"cpu":self.report.cpu,"disk":self.report.disk,"ram":self.report.memory,"error":self.report.error,
  "version":self.report.version,"xray":self.report.xray,"firewall":self.report.firewall,"uptime":self.report.uptime,
@@ -103,7 +125,7 @@ impl Server {
  json!({"id":l.id,"name":l.name,"port":l.port,"site":l.site,"site_port":l.site_port,"enabled":l.enabled,
  "expires":l.expires,"quota":l.quota,"monthly":l.monthly,"customer":l.customer,"note":l.note,"created":l.created,
  "price":l.price,"up":u.up,"down":u.down,"last":u.last,"ips":u.ips,"status":state,"error":u.error,
- "link":l.link(&self.host),"reachable":self.checks.get(&l.id)})
+ "link":l.link(self.endpoint()),"reachable":self.checks.get(&l.id)})
  }).collect()
     }
     pub fn update(&mut self, r: Report) {
@@ -289,4 +311,58 @@ pub async fn restore(pool: &PgPool, key: &[u8; 32], file: &str) -> Result<()> {
     }
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_server_gets_a_reusable_ticket_without_losing_its_identity() -> Result<()> {
+        let mut server: Server = serde_json::from_value(json!({
+            "host": "192.0.2.1", "key": "existing-device", "code": "old-code", "until": 1
+        }))?;
+        assert_eq!(server.endpoint(), "192.0.2.1");
+        let ticket = server.ticket(false);
+        assert!(!ticket.is_empty());
+        assert!(server.code.is_empty());
+        assert_eq!(server.until, 0);
+        let key = [7; 32];
+        let mut restored: Server = open(&key, &seal(&key, &server)?)?;
+        assert_eq!(restored.ticket(false), ticket);
+        assert!(!restored.summary().to_string().contains(&ticket));
+        assert!(!serde_json::to_string(&restored.config())?.contains(&ticket));
+        restored.candidate = "pending-device".into();
+        restored.candidate_host = "192.0.2.2".into();
+        assert_ne!(restored.ticket(true), ticket);
+        assert!(restored.candidate.is_empty() && restored.candidate_host.is_empty());
+        assert_eq!(restored.key, "existing-device");
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_domain_keeps_the_link_identical_when_the_host_changes() {
+        let mut server = Server {
+            host: "192.0.2.1".into(),
+            connect_domain: "hk01.example.com".into(),
+            lines: vec![Line::new(20001)],
+            ..Default::default()
+        };
+        let before = server.views()[0]["link"].clone();
+        assert!(
+            before
+                .as_str()
+                .unwrap()
+                .contains("@hk01.example.com:20001?")
+        );
+        server.host = "2001:db8::1".into();
+        assert_eq!(server.views()[0]["link"], before);
+        server.connect_domain.clear();
+        assert!(
+            server.views()[0]["link"]
+                .as_str()
+                .unwrap()
+                .contains("@[2001:db8::1]:20001?")
+        );
+    }
 }

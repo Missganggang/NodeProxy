@@ -68,7 +68,8 @@ const icons = [
 ]
 const titles: any = {
   server: '添加服务器',
-  ticket: '安装命令',
+  ticket: '安装与迁移命令',
+  'rotate-ticket': '重置安装命令',
   ssh: 'SSH 自动安装',
   create: '批量创建节点',
   edit: '编辑节点',
@@ -289,6 +290,7 @@ function open(kind: string, row: any = {}) {
   form.value = {
     lo: 20000,
     hi: 29999,
+    connect_domain: '',
     start: server.value?.lo,
     count: 10,
     days: kind === 'renew' ? 30 : 0,
@@ -325,6 +327,32 @@ async function ticket() {
   await guard(async () => {
     open('ticket')
     cmd.value = (await api('ticket')).command
+  })
+}
+async function rotateTicket() {
+  try {
+    await ElMessageBox.confirm(
+      '原命令将立即失效，未完成的迁移会取消。当前已接入的服务器会继续运行。',
+      '重置安装命令',
+      {
+        confirmButtonText: '重置并显示新命令',
+        cancelButtonText: '取消',
+        type: 'warning',
+      },
+    )
+  } catch {
+    return
+  }
+  await guard(async () => {
+    cmd.value = (await api('rotate-ticket')).command
+    toast.success('已重置，请重新保存命令')
+    await load()
+  })
+}
+async function checkDomain() {
+  await guard(async () => {
+    const { ip } = await api('domain-check')
+    toast.success('主控解析结果与服务器 IP 一致 · ' + ip)
   })
 }
 async function totp() {
@@ -367,6 +395,23 @@ async function submit() {
   await guard(async () => {
     const op = modal.value,
       f = fields()
+    if (
+      op === 'server' &&
+      f.id &&
+      f.count &&
+      (f.connect_domain.trim().toLowerCase() || f.host) !==
+        (server.value.connect_domain || server.value.host)
+    ) {
+      try {
+        await ElMessageBox.confirm(
+          '连接地址将改变。已发出的二维码不会自动更新，请让客户重新导入或刷新订阅。',
+          '确认更换连接地址',
+          { confirmButtonText: '保存', cancelButtonText: '取消', type: 'warning' },
+        )
+      } catch {
+        return
+      }
+    }
     if (op === 'create' && !ports.value.length) {
       const result = await api('preview', f)
       ports.value = result.ports
@@ -622,7 +667,8 @@ function stateClass(t: string) {
                 >
                   <td>
                     <strong>{{ s.name }}</strong
-                    ><small>{{ s.host }}</small>
+                    ><small>{{ s.host }}</small
+                    ><small v-if="s.connect_domain">{{ s.connect_domain }}</small>
                   </td>
                   <td>{{ s.group || '—' }}</td>
                   <td>
@@ -663,9 +709,20 @@ function stateClass(t: string) {
             </p>
             <p class="danger" v-if="server.error">{{ server.error }}</p>
             <p>接入状态　{{ server.install || '等待生成安装命令' }}</p>
-            <div class="tools" v-if="!server.registered && data.admin">
-              <button class="primary" @click="ticket"><Terminal />生成安装命令</button
-              ><button @click="open('ssh')">SSH 自动安装</button>
+            <p>
+              连接地址　{{ server.connect_domain || server.host }}
+              <button
+                v-if="data.admin && server.connect_domain"
+                class="text"
+                :disabled="busy"
+                @click="checkDomain"
+              >
+                检查 DNS 解析
+              </button>
+            </p>
+            <div class="tools" v-if="data.admin">
+              <button class="primary" @click="ticket"><Terminal />安装与迁移命令</button
+              ><button v-if="!server.registered" @click="open('ssh')">SSH 自动安装</button>
             </div>
             <button v-if="server.online" @click="act('recheck', {}, false)">重新检查公网端口</button>
           </div>
@@ -679,7 +736,7 @@ function stateClass(t: string) {
               <span class="tile"><Server /></span>
               <div>
                 <strong>{{ server.name }}</strong
-                ><small>{{ server.host }}</small>
+                ><small>{{ server.connect_domain || server.host }}</small>
               </div>
               <span class="badge" :class="{ ok: server.online }">{{
                 server.online ? (server.pending ? '同步中' : '在线') : '离线'
@@ -1006,7 +1063,7 @@ function stateClass(t: string) {
     <div class="shade" v-if="modal" @click.self="!busy && close()">
       <form class="modal" @submit.prevent="submit">
         <h2>
-          {{ titles[modal]
+          {{ modal === 'server' && form.id ? '编辑服务器' : titles[modal]
           }}<button type="button" class="icon" :disabled="busy" @click="close"><X /></button>
         </h2>
         <div class="fields">
@@ -1017,10 +1074,24 @@ function stateClass(t: string) {
             <Server />{{ server.name }}　{{ server.host }}
           </div>
           <template v-if="modal === 'ticket'"
-            ><p class="full">在目标服务器执行以下命令。令牌 15 分钟内有效，仅可注册一次。</p>
+            ><p class="full">
+              此命令永久有效，可重复使用。迁移时在新服务器执行同一条命令，检查通过后将接管该服务器的全部节点。
+            </p>
+            <p class="full" v-if="server.connect_domain">
+              确认新机端口可用后，将 {{ server.connect_domain }} 的 DNS 记录指向新 IP，保持灰色云朵（仅
+              DNS）。待缓存更新后再关闭旧机。
+            </p>
+            <p class="full danger" v-else>
+              当前使用 IP 连接。迁移到不同 IP 后需要更新二维码。建议发放前先配置固定连接域名。
+            </p>
+            <p class="full">
+              持有命令的人可以接管节点，请勿分享。若发生泄露，请立即重置并核实当前服务器。
+            </p>
             <textarea class="full mono" rows="5" readonly :value="cmd"></textarea
-            ><button type="button" class="full primary" @click="copy(cmd)">
-              复制安装命令
+            ><button type="button" class="primary" :disabled="busy || !cmd" @click="copy(cmd)">
+              复制安装命令</button
+            ><button type="button" class="danger" :disabled="busy || !cmd" @click="rotateTicket">
+              重置安装命令
             </button></template
           >
           <template v-if="modal === 'ssh'">
@@ -1064,7 +1135,19 @@ function stateClass(t: string) {
           </template>
           <template v-if="modal === 'server'">
             <label>服务器名称<input required v-model="form.name" placeholder="香港 01" /></label
-            ><label>公网 IP<input required v-model="form.host" :disabled="form.registered" /></label>
+            ><label>公网 IP<input required v-model.trim="form.host" /></label>
+            <label class="full"
+              >连接域名（可选，必须灰色云朵；不填用 IP）
+              <input
+                v-model.trim="form.connect_domain"
+                placeholder="例如 hk01.example.com"
+                maxlength="253"
+              />
+              <small
+                >用于链接、二维码和订阅。使用 Cloudflare 时请选择「仅
+                DNS」。迁移时保留域名，只更新解析记录。REALITY 借用站点单独设置。</small
+              >
+            </label>
             <label class="full">分组<input v-model="form.group" /></label>
             <label
               >最小端口<input
@@ -1179,9 +1262,7 @@ function stateClass(t: string) {
             </div>
             <small class="full"
               >共
-              {{
-                form.ids.length
-              }}
+              {{ form.ids.length }}
               条，永久节点将从今天开始计时。续费会启用节点，已耗尽的流量需另行重置。</small
             ></template
           >

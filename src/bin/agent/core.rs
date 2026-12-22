@@ -32,6 +32,18 @@ fn pack<T: Name>(m: T) -> Option<TypedMessage> {
         value: m.encode_to_vec(),
     })
 }
+pub fn local_bind() -> Option<std::net::Ipv4Addr> {
+    std::env::var("NP_URL")
+        .unwrap_or_default()
+        .starts_with("ws://127.0.0.1:")
+        .then(|| {
+            std::env::var("NP_LOOPBACK")
+                .ok()
+                .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+                .filter(|ip| ip.is_loopback())
+                .unwrap_or(std::net::Ipv4Addr::LOCALHOST)
+        })
+}
 fn inbound(l: &Line) -> Result<AddInboundRequest> {
     let target = reality::Config {
         dest: format!("{}:{}", l.site, l.site_port),
@@ -48,13 +60,10 @@ fn inbound(l: &Line) -> Result<AddInboundRequest> {
         ..Default::default()
     };
     let port = l.port as u32;
-    let listen = if std::env::var("NP_URL")
-        .unwrap_or_default()
-        .starts_with("ws://127.0.0.1:")
-    {
+    let listen = if let Some(bind) = local_bind() {
         use proto::xray::common::net::{IpOrDomain, ip_or_domain::Address};
         Some(IpOrDomain {
-            address: Some(Address::Ip(vec![127, 0, 0, 1])),
+            address: Some(Address::Ip(bind.octets().to_vec())),
         })
     } else {
         None

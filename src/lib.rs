@@ -216,6 +216,7 @@ impl Usage {
 #[serde(default)]
 pub struct Report {
     pub rev: u64,
+    pub handoff: String,
     pub usage: BTreeMap<String, Usage>,
     pub version: String,
     pub xray: String,
@@ -229,6 +230,8 @@ pub struct Report {
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     pub rev: u64,
+    #[serde(default)]
+    pub handoff: String,
     pub lines: Vec<Line>,
     pub baseline: BTreeMap<String, Usage>,
 }

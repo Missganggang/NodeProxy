@@ -249,7 +249,7 @@ async fn sub(State(a): State<App>, Path(key): Path<String>) -> Result<Response, 
                     .get(&l.id)
                     .is_some_and(|u| u.status == "正常" && l.state(u) == "正常")
             {
-                links.push(l.link(&s.host));
+                links.push(l.link(s.endpoint()));
             }
         }
     }
@@ -328,6 +328,7 @@ async fn main() -> Result<()> {
         .route("/api/v1/logout", post(logout))
         .route("/api/v1/state", get(state))
         .route("/api/v1/action", post(actions::action))
+        .route("/agent/enroll", post(nodes::enroll))
         .route("/sub/{key}", get(sub))
         .route(
             "/install.sh",

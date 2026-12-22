@@ -43,11 +43,7 @@ async fn probe(p: &Probe) -> Result<Vec<u16>> {
     if p.count == 0 {
         return Ok(vec![]);
     }
-    let listen = if env::var("NP_URL")?.starts_with("ws://127.0.0.1:") {
-        "127.0.0.1"
-    } else {
-        "0.0.0.0"
-    };
+    let listen = core::local_bind().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
     allocate(p, |port| TcpListener::bind((listen, port)).is_ok())
 }
 async fn save(db: &SqlitePool, key: &[u8; 32], c: &Config, r: &Report) -> Result<()> {
@@ -108,10 +104,33 @@ async fn worker(
         .and_then(|v| String::from_utf8(v.stdout).ok())
         .and_then(|s| s.split_whitespace().nth(1).map(String::from))
         .unwrap_or_default();
+    let mut staging = None::<tokio::time::Instant>;
     loop {
         tokio::select! {
-        _=timer.tick()=>{},
-        Some(new)=changes.recv()=>{c=new;save(&db,&key,&c,&r).await?;}
+        _=timer.tick()=>{
+            // An interrupted or superseded installation may not keep serving.
+            if staging.is_some_and(|at|at.elapsed() > Duration::from_secs(50)) {
+                c = Config::default();
+                staging = None;
+            }
+        },
+        Some(new) = changes.recv() => {
+            // Only an explicit installation imports the panel's billing baseline.
+            // A normal reconnect must keep locally collected offline traffic.
+            if !new.handoff.is_empty() || staging.is_some() {
+                for (id, baseline) in &new.baseline {
+                    let local = r.usage.entry(id.clone()).or_default();
+                    local.up = baseline.up;
+                    local.down = baseline.down;
+                    local.last = baseline.last;
+                    local.reset = baseline.reset;
+                    local.month = baseline.month;
+                }
+            }
+            c = new;
+            staging = (!c.handoff.is_empty()).then(tokio::time::Instant::now);
+            if staging.is_none() {save(&db,&key,&c,&r).await?;}
+        }
         }
         sys.refresh_memory();
         sys.refresh_cpu_all();
@@ -127,7 +146,15 @@ async fn worker(
             Ok(()) => String::new(),
             Err(e) => format!("Xray 同步失败 {e}"),
         };
-        save(&db, &key, &c, &r).await?;
+        r.handoff = c.handoff.clone();
+        if staging.is_some() && r.usage.values().any(|u| !u.error.is_empty()) {
+            // Undo partial port creation before reporting a rejected migration.
+            c = Config::default();
+            let _ = core::reconcile(&c, &mut Report::default(), &api).await;
+            staging = None;
+        } else if staging.is_none() {
+            save(&db, &key, &c, &r).await?;
+        }
         output.send_replace(r.clone());
     }
 }

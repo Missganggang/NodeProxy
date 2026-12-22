@@ -55,6 +55,16 @@ async function until(check) {
   }
   throw Error('Timed out')
 }
+const installToken = (command) => command.match(/--token ([0-9a-f]{64})'/)[1]
+async function enroll(id, command, key, host) {
+  const res = await fetch(url + '/agent/enroll', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Real-IP': host },
+    body: JSON.stringify({ id, key, token: installToken(command) }),
+  })
+  if (!res.ok) throw Error('Enrollment refused')
+  return (await res.json()).state
+}
 const startX = () => run(xray, ['run', '-c', 'config.json'])
 const panel = () => run(resolve('target/debug/panel' + xe), [], env)
 const login = () => api('login', { user: 'admin', password: env.NP_ADMIN_PASSWORD })
@@ -76,7 +86,7 @@ try {
   console.log('LOGIN OK')
   let server = ''
   const state = () => api('state?server=' + server)
-  server = (await state()).servers.find((s) => s.host === '127.0.0.1')?.id || ''
+  server = (await state()).servers.find((s) => s.name === '香港 01')?.id || ''
   const action = (op, data = {}) => api('action', { op, server, rid: randomUUID(), ...data })
   if (!server)
     server = (
@@ -85,12 +95,11 @@ try {
   const machine = (await state()).servers.find((s) => s.id === server)
   const selected = async () => (await state()).servers.find((s) => s.id === server)
   const meta = join(dir, 'agent.json')
+  const command = (await action('ticket')).command
   if (!machine.registered) {
-    const command = (await action('ticket')).command
-    writeFileSync(
-      meta,
-      JSON.stringify({ NP_KEY: secret(), NP_TOKEN: command.split(' ').at(-1), NP_ID: server }),
-    )
+    const key = secret()
+    await enroll(server, command, key, '127.0.0.1')
+    writeFileSync(meta, JSON.stringify({ NP_KEY: key, NP_ID: server }))
   }
   const startAgent = () =>
     run(resolve('target/debug/agent' + xe), [], {
@@ -112,10 +121,9 @@ try {
   const otherMeta = join(dir, 'secondary.json')
   if (!(await otherState()).servers.find((s) => s.id === other).registered) {
     const cmd = (await action('ticket', { server: other })).command
-    writeFileSync(
-      otherMeta,
-      JSON.stringify({ NP_KEY: secret(), NP_TOKEN: cmd.split(' ').at(-1), NP_ID: other }),
-    )
+    const key = secret()
+    await enroll(other, cmd, key, '127.0.0.2')
+    writeFileSync(otherMeta, JSON.stringify({ NP_KEY: key, NP_ID: other }))
   }
   cfg.api.listen = '127.0.0.1:17612'
   writeFileSync(join(dir, 'secondary-core.json'), JSON.stringify(cfg))
@@ -255,6 +263,8 @@ try {
   assert.equal((await state()).admin, false)
   await assert.rejects(action('delete', { ids }))
   await assert.rejects(action('ticket', { server: other }))
+  await assert.rejects(action('ticket'))
+  await assert.rejects(action('rotate-ticket'))
   await assert.rejects(action('backup'))
   await login()
   await action('remove-account', { name: employee })
@@ -297,6 +307,78 @@ try {
   await login()
   await until(active)
   console.log('RECONNECTION OK')
+  assert.equal((await action('ticket')).command, command)
+  assert.equal(
+    await enroll(server, command, JSON.parse(readFileSync(meta)).NP_KEY, '127.0.0.1'),
+    'active',
+  )
+  const serverForm = { host: '127.0.0.1', name: '香港 01', group: '亚洲', lo: 20000, hi: 29999 }
+  await action('server', { ...serverForm, connect_domain: '' })
+  const ipLink = (await state()).lines[0].link
+  assert.equal(new URL(ipLink).hostname, '127.0.0.1')
+  await assert.rejects(
+    action('server', { ...serverForm, connect_domain: 'https://bad.example.com/path' }),
+  )
+  await action('server', { ...serverForm, connect_domain: '  HK01.Example.com ' })
+  const before = await state()
+  const domainLink = before.lines[0].link
+  assert.equal(domainLink, ipLink.replace('@127.0.0.1:', '@hk01.example.com:'))
+  assert.equal(new URL(domainLink).searchParams.get('sni'), 'www.apple.com')
+  const subUrl = before.customers.find((c) => c.id === customer.id).sub
+  assert.equal(await sub(subUrl), domainLink)
+  const key = secret()
+  await assert.rejects(enroll(server, command, key, '127.0.0.2'))
+  const newIp = '127.0.0.3'
+  cfg.api.listen = '127.0.0.1:17613'
+  writeFileSync(join(dir, 'replacement-core.json'), JSON.stringify(cfg))
+  run(xray, ['run', '-c', 'replacement-core.json'])
+  const conflict = createServer((c) => c.end())
+  await new Promise((res, rej) => conflict.on('error', rej).listen(first.port, newIp, res))
+  const replace = () =>
+    run(resolve('target/debug/agent' + xe), [], {
+      NP_URL: url.replace('http', 'ws') + '/agent',
+      XRAY_PORT: '17613',
+      XRAY_BIN: xray,
+      NP_KEY: key,
+      NP_ID: server,
+      NP_LOOPBACK: newIp,
+      NP_DB: 'replacement.db',
+    })
+  await enroll(server, command, key, newIp)
+  const failed = replace()
+  try {
+    await until(async () => (await selected()).install.startsWith('接入失败'))
+    assert.equal((await selected()).host, '127.0.0.1')
+    assert(await checkPort())
+  } finally {
+    failed.kill()
+    conflict.close()
+  }
+  console.log('CONFLICT KEPT ORIGINAL HOST ONLINE')
+  await enroll(server, command, key, newIp)
+  const replacement = replace()
+  await until(async () => (await selected()).host === newIp && (await active()))
+  await wait(4700)
+  const moved = await state()
+  assert.equal((await selected()).host, newIp)
+  assert.deepEqual(
+    moved.lines.map((l) => l.link),
+    before.lines.map((l) => l.link),
+  )
+  assert.equal(moved.lines[0].up, before.lines[0].up)
+  assert.equal(moved.lines[0].down, before.lines[0].down)
+  assert.equal(moved.lines[0].expires, before.lines[0].expires)
+  assert.equal(await sub(subUrl), domainLink)
+  assert.equal((await action('ticket')).command, command)
+  assert(!JSON.stringify(moved).includes(installToken(command)))
+  assert.notEqual((await action('rotate-ticket')).command, command)
+  await assert.rejects(enroll(server, command, secret(), '127.0.0.4'))
+  replacement.kill()
+  await until(async () => !(await selected()).online)
+  replace()
+  await until(active)
+  assert.equal(await sub(subUrl), domainLink)
+  console.log('REUSABLE INSTALL, 100 UNCHANGED LINKS, USAGE, SUBSCRIPTION, ROTATION AND RECONNECT OK')
   if (process.env.HOLD_TEST) await wait(+process.env.HOLD_TEST)
 } finally {
   blocker.close()

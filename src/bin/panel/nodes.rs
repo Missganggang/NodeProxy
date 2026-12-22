@@ -4,6 +4,93 @@ use futures_util::{StreamExt, stream};
 use russh::{ChannelMsg, client, keys::*};
 use zeroize::Zeroizing;
 
+// Only the installer may propose a replacement. Regular reconnects use the
+// per-machine key and cannot initiate a takeover, even after a panel restart.
+pub async fn enroll(State(app): State<App>, headers: HeaderMap, Json(h): Json<Hello>) -> Api {
+    let mut d = app.data.lock().await;
+    let mut s = d
+        .servers
+        .get(&h.id)
+        .filter(|s| {
+            !h.token.is_empty()
+                && ((!s.install_token.is_empty() && hash(&h.token) == hash(&s.install_token))
+                    || (s.key.is_empty()
+                        && s.install_token.is_empty()
+                        && s.until > now()
+                        && s.code == hash(&h.token)))
+        })
+        .context("安装命令无效或已重置")?
+        .clone();
+    secret(&h.key)?;
+    let key = hash(&h.key);
+    if key == s.key {
+        return Ok(Json(json!({"state":"active"})));
+    }
+    // The bundled Caddy overwrites X-Real-IP using the TCP peer. A manually
+    // configured initial IP stays authoritative, including on NAT hosts.
+    let source = headers
+        .get("x-real-ip")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| public_ip(*ip) || (app.dev() && ip.is_loopback()));
+    let replacement = !s.key.is_empty();
+    let host = source
+        .filter(|_| replacement)
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| s.host.clone());
+    if d.servers
+        .values()
+        .any(|other| other.id != s.id && other.host == host)
+    {
+        return Err(anyhow!("新 IP 已关联另一台服务器").into());
+    }
+    s.candidate = key;
+    s.until = 0;
+    s.code.clear();
+    s.candidate_host = host.clone();
+    s.install = if replacement {
+        "新机器正在接入，等待节点检查"
+    } else {
+        "等待 Agent 启动"
+    }
+    .into();
+    app.commit(
+        &mut d,
+        Some(s),
+        None,
+        Some(("installer", "安装申请", &host)),
+    )
+    .await?;
+    Ok(Json(json!({"state":"pending"})))
+}
+
+async fn prepare(socket: &mut WebSocket, s: &Server) -> Result<Report> {
+    let mut config = s.config();
+    let nonce = id();
+    config.handoff = nonce.clone();
+    socket
+        .send(Message::Text(
+            serde_json::to_string(&Down::Sync(config))?.into(),
+        ))
+        .await?;
+    loop {
+        match socket.recv().await.context("新机器已断开")?? {
+            Message::Text(t) => {
+                if let Up::Heartbeat(r) = serde_json::from_str(&t)?
+                    && r.handoff == nonce
+                    && r.rev == s.rev
+                    && r.error.is_empty()
+                {
+                    return Ok(r);
+                }
+            }
+            Message::Close(_) => bail!("新机器已断开"),
+            _ => {}
+        }
+    }
+}
+
 pub async fn connected(app: App, mut socket: WebSocket) -> Result<()> {
     let Some(Ok(Message::Text(text))) = timeout(Duration::from_secs(10), socket.recv()).await?
     else {
@@ -17,9 +104,84 @@ pub async fn connected(app: App, mut socket: WebSocket) -> Result<()> {
     {
         let mut d = app.data.lock().await;
         let mut s = d.servers.get(&node).context("服务器不存在")?.clone();
-        if s.key.is_empty() {
+        let device = hash(&h.key);
+        if device == s.candidate {
+            drop(d);
+            // Keep the old connection active until the new core has actually
+            // bound the requested ports. Never wait on network I/O under the lock.
+            let mut report = timeout(Duration::from_secs(45), prepare(&mut socket, &s)).await??;
+            d = app.data.lock().await;
+            let current = d.servers.get(&node).context("服务器已移除")?;
             ensure!(
-                s.until > now() && !h.token.is_empty() && s.code == hash(&h.token),
+                current.candidate == device && current.rev == s.rev,
+                "安装申请或配置已变更"
+            );
+            // Include any final samples that arrived from the original host
+            // while the candidate was binding its ports.
+            for (id, u) in &mut report.usage {
+                if let (Some(before), Some(latest)) =
+                    (s.report.usage.get(id), current.report.usage.get(id))
+                    && (u.reset, u.month) == (latest.reset, latest.month)
+                    && (before.reset, before.month) == (latest.reset, latest.month)
+                {
+                    u.up += latest.up.saturating_sub(before.up);
+                    u.down += latest.down.saturating_sub(before.down);
+                    u.last = u.last.max(latest.last);
+                }
+            }
+            s = current.clone();
+            let failed = s.lines.iter().any(|l| {
+                report
+                    .usage
+                    .get(&l.id)
+                    .is_none_or(|u| !u.error.is_empty() || u.status != l.state(u))
+            });
+            if failed {
+                s.install = "接入失败，请检查新机端口和核心配置，原机器保持不变".into();
+                s.candidate.clear();
+                s.candidate_host.clear();
+                app.commit(
+                    &mut d,
+                    Some(s),
+                    None,
+                    Some(("agent", "接入失败", "端口或配置异常")),
+                )
+                .await?;
+                bail!("新机未就绪")
+            }
+            ensure!(
+                !d.servers
+                    .values()
+                    .any(|other| other.id != node && other.host == s.candidate_host),
+                "目标地址已使用"
+            );
+            let event = if s.key.is_empty() { "注册" } else { "迁移" };
+            let detail = format!("{} → {}", s.host, s.candidate_host);
+            s.host = std::mem::take(&mut s.candidate_host);
+            s.key = std::mem::take(&mut s.candidate);
+            s.code.clear();
+            s.until = 0;
+            if event == "迁移" {
+                s.pin.clear();
+            }
+            s.checks.clear();
+            s.install = format!("已{event}");
+            report.handoff.clear();
+            s.update(report);
+            app.commit(
+                &mut d,
+                Some(s.clone()),
+                None,
+                Some(("agent", event, &detail)),
+            )
+            .await?;
+        } else if s.key.is_empty() {
+            // Allow an already-issued, unexpired legacy installer to finish once.
+            ensure!(
+                s.install_token.is_empty()
+                    && s.until > now()
+                    && !h.token.is_empty()
+                    && s.code == hash(&h.token),
                 "令牌失效"
             );
             s.key = hash(&h.key);
@@ -29,7 +191,7 @@ pub async fn connected(app: App, mut socket: WebSocket) -> Result<()> {
             app.commit(&mut d, Some(s.clone()), None, Some(("agent", "注册", "")))
                 .await?;
         } else {
-            ensure!(s.key == hash(&h.key), "身份无效")
+            ensure!(s.key == device, "身份无效")
         }
         tx.try_send(Down::Sync(s.config()))
             .map_err(|_| anyhow!("队列繁忙"))?;
@@ -106,7 +268,12 @@ async fn heartbeat(app: &App, node: &str, generation: &str, r: Report) -> Result
         "会话失效"
     );
     let mut s = d.servers.get(node).context("已移除")?.clone();
-    let resend = r.rev != s.rev;
+    if !r.handoff.is_empty() {
+        return Ok(None);
+    }
+    if r.rev != s.rev && r.error.is_empty() {
+        return Ok(Some(Down::Sync(s.config())));
+    }
     let ports: Vec<_> = s
         .lines
         .iter()
@@ -118,13 +285,12 @@ async fn heartbeat(app: &App, node: &str, generation: &str, r: Report) -> Result
     let host = s.host.clone();
     s.update(r);
     let rev = s.rev;
-    let response = resend.then(|| Down::Sync(s.config()));
     app.commit(&mut d, Some(s), None, None).await?;
     drop(d);
-    if !ports.is_empty() && !resend {
+    if !ports.is_empty() {
         tokio::spawn(check_ports(app.clone(), node.to_owned(), host, rev, ports));
     }
-    Ok(response)
+    Ok(None)
 }
 
 async fn check_ports(app: App, node: String, host: String, rev: u64, ports: Vec<(String, u16)>) {
@@ -150,7 +316,12 @@ async fn check_ports(app: App, node: String, host: String, rev: u64, ports: Vec<
         .collect::<Vec<_>>()
         .await;
     let mut d = app.data.lock().await;
-    if let Some(mut s) = d.servers.get(&node).cloned().filter(|s| s.rev == rev) {
+    if let Some(mut s) = d
+        .servers
+        .get(&node)
+        .cloned()
+        .filter(|s| s.rev == rev && s.host == host)
+    {
         s.checks.extend(results);
         let _ = app.commit(&mut d, Some(s), None, None).await;
     }

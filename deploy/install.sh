@@ -5,6 +5,18 @@ base='@BASE@'
 [[ $EUID -eq 0 && $1 == --id && $2 =~ ^[0-9a-f-]{36}$ && $3 == --token && $4 =~ ^[0-9a-f]{64}$ ]] || exit 2
 id=$2
 ticket=$4
+set --
+# Enroll only on explicit execution. The reusable token is never placed in
+# agent.env or passed to curl as an argument.
+enroll() {
+ local key=$1
+ [[ $key =~ ^[0-9a-f]{64}$ ]] || { echo '设备密钥无效' >&2; exit 22; }
+ printf '{"id":"%s","token":"%s","key":"%s"}' "$id" "$ticket" "$key" |
+   curl -fsS --connect-timeout 15 --max-time 45 -H 'Content-Type: application/json' \
+      --data-binary @- "$base/agent/enroll" -o /dev/null ||
+   { echo '注册申请失败，请检查安装命令、IP 和主控版本。' >&2; exit 22; }
+ unset ticket
+}
 echo NP_CHECK
 source /etc/os-release
 case "$ID:$VERSION_ID" in debian:12|debian:13|ubuntu:22.04|ubuntu:24.04) ;; *) exit 21;; esac
@@ -14,11 +26,13 @@ case "$(uname -m)" in
  *) exit 21 ;;
 esac
 if [[ -f /etc/nodeproxy/agent.env ]] && grep -Fxq "NP_ID=$id" /etc/nodeproxy/agent.env && grep -Fxq "NP_URL=${base/https:/wss:}/agent" /etc/nodeproxy/agent.env; then
- sed -i "s/^NP_TOKEN=.*/NP_TOKEN=$ticket/" /etc/nodeproxy/agent.env
+ enroll "$(sed -n 's/^NP_KEY=//p' /etc/nodeproxy/agent.env)"
+ sed -i '/^NP_TOKEN=/d' /etc/nodeproxy/agent.env
  install -m 644 /opt/nodeproxy/nodeproxy-*.service /etc/systemd/system/
  systemctl daemon-reload
  systemctl enable --now nodeproxy-xray.service nodeproxy-agent.service
  systemctl restart nodeproxy-agent.service
+ echo '已重新接入，请核对主控状态。'
  exit 0
 fi
 if systemctl list-unit-files --no-legend | grep -E '^(x-ui|3x-ui|xray)(@[^ ]*)?\.service ' >/dev/null ||
@@ -44,12 +58,13 @@ chmod 755 agent xray
 chmod 644 xray.json
 ./xray run -test -c xray.json
 ./xray version
+device_key=$(openssl rand -hex 32)
+enroll "$device_key"
 echo NP_START
 cat > /etc/nodeproxy/agent.env <<EOF
 NP_URL=${base/https:/wss:}/agent
 NP_ID=$id
-NP_TOKEN=$ticket
-NP_KEY=$(openssl rand -hex 32)
+NP_KEY=$device_key
 NP_DB=/var/lib/nodeproxy-agent/agent.db
 XRAY_BIN=/opt/nodeproxy/xray
 EOF
