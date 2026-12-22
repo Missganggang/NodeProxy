@@ -1,0 +1,457 @@
+use super::*;
+use zeroize::Zeroizing;
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Input {
+    op: String,
+    server: String,
+    id: String,
+    rid: String,
+    name: String,
+    note: String,
+    group: String,
+    host: String,
+    lo: u16,
+    hi: u16,
+    count: usize,
+    start: u16,
+    site: String,
+    site_port: u16,
+    ports: Vec<u16>,
+    ids: Vec<String>,
+    days: i64,
+    expires: i64,
+    quota: u64,
+    monthly: bool,
+    customer: String,
+    price: i64,
+    port: u16,
+    user: String,
+    pin: String,
+    password: String,
+    private_key: bool,
+    contact: String,
+    code: String,
+    secret: String,
+}
+pub async fn action(State(app): State<App>, h: HeaderMap, Json(v): Json<Input>) -> Api {
+    let (user, admin) = app.user(&h).await?;
+    Ok(Json(apply(&app, user, admin, v).await?))
+}
+fn label(s: &str) -> Result<&str> {
+    ensure!(
+        !s.trim().is_empty() && s.len() <= 150 && !s.contains(['\n', '\r']),
+        "名称不能为空或过长"
+    );
+    Ok(s.trim())
+}
+fn editable_host(a: &App, h: &str) -> Result<()> {
+    let ip = h
+        .parse::<std::net::IpAddr>()
+        .context("请填写服务器公网 IP")?;
+    ensure!(
+        public_ip(ip) || (a.dev() && ip.is_loopback()),
+        "仅允许公网地址"
+    );
+    Ok(())
+}
+async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value> {
+    let op = v.op.as_str();
+    ensure!(
+        v.note.len() <= 2000
+            && v.contact.len() <= 256
+            && v.price.unsigned_abs() <= 100_000_000_000
+            && v.site.len() <= 253
+            && v.days >= 0
+            && v.days <= 36500
+            && v.expires >= 0
+            && v.expires < 32503680000
+            && v.quota <= 9_000_000_000_000_000,
+        "参数超出范围"
+    );
+    let ok = json!({"ok":true});
+    if op == "backup" {
+        ensure!(admin, "仅管理员可备份");
+        return Ok(json!({"file":a.backup().await?}));
+    }
+    if op == "totp-start" {
+        let secret = hex::encode(random::<20>());
+        return Ok(json!({"url":otp(&user,&secret)?.get_url(),"secret":secret}));
+    }
+    let mut d = a.data.lock().await;
+    if matches!(
+        op,
+        "account"
+            | "remove-account"
+            | "password"
+            | "totp"
+            | "customer"
+            | "remove-customer"
+            | "rotate-sub"
+            | "ledger"
+            | "template"
+            | "remove-template"
+    ) {
+        let mut m = d.meta.clone();
+        let mut revoke = None;
+        match op {
+            "account" | "password" => {
+                let name = if op == "password" {
+                    user.clone()
+                } else {
+                    ensure!(admin, "权限不足");
+                    label(&v.name)?.to_string()
+                };
+                ensure!(
+                    op == "password" || !m.accounts.contains_key(&name),
+                    "账号已存在"
+                );
+                let pwd = password(v.password).await?;
+                m.accounts.entry(name.clone()).or_default().password = pwd;
+                if op == "password" {
+                    revoke = Some(name);
+                }
+            }
+            "remove-account" => {
+                ensure!(
+                    admin && m.accounts.get(&v.name).is_some_and(|s| !s.admin),
+                    "不可删除该账号"
+                );
+                m.accounts.remove(&v.name);
+                revoke = Some(v.name);
+            }
+            "totp" => {
+                let acc = m.accounts.get_mut(&user).context("账号不存在")?;
+                if !acc.totp.is_empty() {
+                    ensure!(otp(&user, &acc.totp)?.check_current(&v.code)?, "验证码错误");
+                    acc.totp.clear();
+                } else {
+                    ensure!(
+                        v.secret.len() == 40 && otp(&user, &v.secret)?.check_current(&v.code)?,
+                        "验证码错误"
+                    );
+                    acc.totp = v.secret;
+                }
+            }
+            "customer" => {
+                let mut c = if v.id.is_empty() {
+                    Customer {
+                        id: id(),
+                        sub: token(),
+                        ..Default::default()
+                    }
+                } else {
+                    m.customers.get(&v.id).context("客户不存在")?.clone()
+                };
+                c.name = label(&v.name)?.into();
+                c.contact = v.contact;
+                c.note = v.note;
+                m.customers.insert(c.id.clone(), c);
+            }
+            "remove-customer" => {
+                ensure!(
+                    !d.servers
+                        .values()
+                        .any(|s| s.lines.iter().any(|l| l.customer == v.id)),
+                    "客户仍有关联节点"
+                );
+                m.customers.remove(&v.id);
+            }
+            "rotate-sub" => {
+                m.customers.get_mut(&v.id).context("客户不存在")?.sub = token();
+            }
+            "ledger" => {
+                ensure!(admin && v.price != 0, "仅管理员可登记非零金额");
+                m.ledger.insert(0,json!({"id":id(),"at":now(),"name":label(&v.name)?,"amount":v.price,"note":v.note,"customer":v.customer,"server":v.server}));
+            }
+            "template" => {
+                let name = label(&v.name)?;
+                m.templates.insert(name.into(),json!({"name":name,"days":v.days,"quota":v.quota,"monthly":v.monthly,"site":normalize_site(&v.site)?,"site_port":v.site_port,"price":v.price}));
+            }
+            _ => {
+                m.templates.remove(&v.name);
+            }
+        }
+        a.commit(&mut d, None, Some(m), Some((&user, op, "")))
+            .await?;
+        drop(d);
+        if let Some(name) = revoke {
+            a.sessions.lock().await.retain(|_, x| x.0 != name);
+        }
+        return Ok(ok);
+    }
+    if op == "server" {
+        ensure!(admin, "仅管理员可添加服务器");
+        editable_host(a, &v.host)?;
+        ensure!(v.lo >= 1024 && v.hi >= v.lo, "端口范围无效");
+        let mut s = if v.server.is_empty() {
+            Server {
+                id: id(),
+                rev: 1,
+                ..Default::default()
+            }
+        } else {
+            d.servers.get(&v.server).context("服务器不存在")?.clone()
+        };
+        let host = v.host.parse::<std::net::IpAddr>()?.to_string();
+        ensure!(
+            !d.servers.values().any(|x| x.host == host && x.id != s.id),
+            "该 IP 已添加"
+        );
+        ensure!(
+            s.lines.iter().all(|l| l.port >= v.lo && l.port <= v.hi),
+            "范围不能排除已有节点"
+        );
+        ensure!(s.key.is_empty() || host == s.host, "已注册机器不可更换 IP");
+        if s.host != host {
+            s.pin.clear();
+            s.code.clear();
+        }
+        s.name = label(&v.name)?.into();
+        s.host = host;
+        s.note = v.note;
+        s.group = v.group;
+        s.lo = v.lo;
+        s.hi = v.hi;
+        let ret = json!({"id":s.id});
+        a.commit(&mut d, Some(s), None, Some((&user, op, "")))
+            .await?;
+        return Ok(ret);
+    }
+    let mut s = d
+        .servers
+        .get(&v.server)
+        .context("请先选择一台服务器")?
+        .clone();
+    if matches!(op, "ticket" | "pin" | "ssh") {
+        ensure!(admin && s.key.is_empty(), "仅管理员可为未注册机器安装");
+        if op == "pin" {
+            ensure!(v.port > 0, "端口无效");
+            drop(d);
+            let pin = nodes::fingerprint(&s.host, v.port).await?;
+            ensure!(
+                s.pin.is_empty() || s.pin == pin,
+                "主机指纹已改变，已阻止连接"
+            );
+            return Ok(json!({"pin":pin}));
+        }
+        let ticket = s.ticket()?;
+        if op == "ssh" {
+            ensure!(
+                v.port > 0
+                    && v.pin.starts_with("SHA256:")
+                    && (s.pin.is_empty() || s.pin == v.pin)
+                    && !v.password.is_empty(),
+                "请先核实 SSH 指纹和认证信息"
+            );
+            s.pin = v.pin;
+            s.install = "正在连接 SSH".into();
+            let cred = nodes::Credentials {
+                user: v.user,
+                password: Zeroizing::new(v.password),
+                key: v.private_key,
+                port: v.port,
+            };
+            a.commit(&mut d, Some(s.clone()), None, Some((&user, op, "")))
+                .await?;
+            tokio::spawn(nodes::install(a.clone(), s, cred, ticket));
+            return Ok(ok);
+        }
+        let cmd = format!(
+            "curl -fsSL {}/install.sh | $([ \"$(id -u)\" = 0 ] || echo sudo) bash -s -- --id {} --token {}",
+            a.url, s.id, ticket
+        );
+        a.commit(&mut d, Some(s), None, Some((&user, op, "")))
+            .await?;
+        return Ok(json!({"command":cmd}));
+    }
+    if op == "recheck" {
+        s.checks.clear();
+        a.commit(&mut d, Some(s), None, Some((&user, op, "")))
+            .await?;
+        return Ok(ok);
+    }
+    ensure!(
+        v.customer.is_empty() || d.meta.customers.contains_key(&v.customer),
+        "客户不存在"
+    );
+    if op != "preview" {
+        uuid::Uuid::parse_str(&v.rid).context("缺少请求 ID")?;
+        if let Some(j) = s.jobs.iter().find(|j| j.id == v.rid) {
+            return Ok(json!({"job":j.id}));
+        }
+    }
+    let mut items = Vec::new();
+    let mut meta = None;
+    if matches!(op, "preview" | "create" | "edit") {
+        let edit = op == "edit";
+        let site = normalize_site(&v.site)?;
+        let prefix = label(&v.name)?;
+        let start = if edit { v.port } else { v.start };
+        let count = if edit { 1 } else { v.count };
+        ensure!(
+            (1..=100).contains(&count)
+                && start >= s.lo
+                && start <= s.hi
+                && v.site_port != 0
+                && v.price >= 0,
+            "请核对创建数量、端口范围、售价和借用站点端口"
+        );
+        let old = s.lines.iter().find(|l| l.id == v.id).cloned();
+        if edit {
+            ensure!(old.is_some(), "节点不存在")
+        }
+        let same_port = edit && old.as_ref().is_some_and(|l| l.port == start);
+        let p = Probe {
+            request: id(),
+            start,
+            end: if edit { start } else { s.hi },
+            count,
+            site: site.clone(),
+            site_port: v.site_port,
+            reserved: s
+                .lines
+                .iter()
+                .filter(|l| !edit || l.id != v.id)
+                .map(|l| l.port)
+                .collect(),
+        };
+        let rev = s.rev;
+        drop(d);
+        let ports = if same_port
+            && old
+                .as_ref()
+                .is_some_and(|l| l.site == site && l.site_port == v.site_port)
+        {
+            vec![start]
+        } else {
+            let mut check = p.clone();
+            if same_port {
+                check.count = 0;
+            }
+            let ports = a.probe(&s, check).await?;
+            if same_port { vec![start] } else { ports }
+        };
+        ensure!(
+            ports.len() == count
+                && ports
+                    .iter()
+                    .all(|v| *v >= start && *v <= p.end && !p.reserved.contains(v))
+                && ports.windows(2).all(|w| w[0] < w[1]),
+            "节点预检结果无效"
+        );
+        if op == "preview" {
+            return Ok(json!({"ports":ports,"site":site}));
+        }
+        ensure!(edit || ports == v.ports, "端口占用已改变，请重新预览");
+        d = a.data.lock().await;
+        s = d.servers.get(&v.server).context("服务器不存在")?.clone();
+        ensure!(
+            s.rev == rev
+                && s.lo <= start
+                && s.hi >= *ports.last().unwrap()
+                && (v.customer.is_empty() || d.meta.customers.contains_key(&v.customer)),
+            "配置已改变，请重新预览"
+        );
+        let mut seq = 1;
+        for port in ports {
+            let mut l = if edit {
+                s.lines
+                    .iter()
+                    .find(|l| l.id == v.id)
+                    .context("节点不存在")?
+                    .clone()
+            } else {
+                Line::new(port)
+            };
+            l.name = if edit {
+                prefix.into()
+            } else {
+                loop {
+                    let name = format!("{prefix}-{seq:03}");
+                    seq += 1;
+                    if !s.lines.iter().any(|l| l.name == name) {
+                        break name;
+                    }
+                }
+            };
+            l.port = port;
+            l.site = site.clone();
+            l.site_port = v.site_port;
+            l.monthly = v.monthly;
+            l.quota = v.quota;
+            l.note = v.note.clone();
+            l.price = v.price;
+            l.customer = v.customer.clone();
+            l.expires = if edit {
+                v.expires
+            } else if v.days == 0 {
+                0
+            } else {
+                now() + v.days * 86400
+            };
+            items.push((l.id.clone(), l.name.clone(), "等待同步".into()));
+            s.checks.remove(&l.id);
+            if edit {
+                s.lines.retain(|o| o.id != l.id);
+            }
+            s.lines.push(l);
+        }
+    } else {
+        ensure!(
+            !v.ids.is_empty()
+                && v.ids.len() <= 1000
+                && v.ids.iter().all(|x| s.lines.iter().any(|l| l.id == *x)),
+            "请在同一台服务器内选择有效节点"
+        );
+        for l in s.lines.iter_mut().filter(|l| v.ids.contains(&l.id)) {
+            match op {
+                "enable" => l.enabled = true,
+                "disable" => l.enabled = false,
+                "delete" => {
+                    ensure!(admin, "仅管理员可以删除节点");
+                }
+                "reset" => l.reset += 1,
+                "uuid" => l.uuid = id(),
+                "keys" => {
+                    l.private = random();
+                    l.sid = hex::encode(random::<8>())
+                }
+                "assign" => l.customer = v.customer.clone(),
+                "renew" => {
+                    ensure!(v.days > 0 && v.price >= 0, "续期天数无效");
+                    l.expires = l.expires.max(now()) + v.days * 86400;
+                    l.enabled = true;
+                    let m = meta.get_or_insert_with(|| d.meta.clone());
+                    m.ledger.insert(0,json!({"id":id(),"at":now(),"name":l.name,"server":s.id,"customer":l.customer,"amount":v.price,"note":format!("续期 {} 天",v.days),"line":l.id}));
+                }
+                "retry" => {
+                    ensure!(
+                        s.report
+                            .usage
+                            .get(&l.id)
+                            .is_some_and(|u| !u.error.is_empty()),
+                        "只能重试失败项"
+                    );
+                }
+                _ => bail!("未知操作"),
+            }
+            s.checks.remove(&l.id);
+            items.push((l.id.clone(), l.name.clone(), "等待同步".into()));
+        }
+        if op == "delete" {
+            s.lines.retain(|l| !v.ids.contains(&l.id));
+        }
+    }
+    s.lines.sort_by_key(|l| l.port);
+    let detail = format!("{} 条 · {}", items.len(), v.rid);
+    s.enqueue(std::mem::take(&mut v.rid), op, items);
+    let ret = json!({"job":s.jobs[0].id});
+    a.commit(&mut d, Some(s.clone()), meta, Some((&user, op, &detail)))
+        .await?;
+    if let Some((_, peer)) = a.peers.lock().await.get(&s.id) {
+        let _ = peer.try_send(Down::Sync(s.config()));
+    }
+    Ok(ret)
+}

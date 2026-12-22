@@ -1,0 +1,42 @@
+[package]
+name = "nodeproxy"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version="0.8", features=["ws","macros"] }
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+chrono = { version="0.4", features=["serde"] }
+argon2 = "0.5"
+rand = "0.8"
+uuid = { version="1", features=["serde","v4"] }
+sqlx = { version="0.8", default-features=false, features=["postgres","sqlite","runtime-tokio-rustls","migrate","macros"] }
+tokio = { version="1", features=["full"] }
+tokio-tungstenite = { version="0.28", features=["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+tonic = "0.14"
+prost = "0.14"
+tonic-prost = "0.14"
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+x25519-dalek = { version="2",features=["static_secrets"] }
+russh = {version="0.66", default-features=false,features=["ring","rsa"]}
+totp-rs = {version="5",features=["otpauth","gen_secret"]}
+tower-http = {version="0.6",features=["fs","set-header"]}
+url = "2"
+zeroize = "1"
+tokio-rustls = {version="0.26",default-features=false,features=["ring","tls12"]}
+webpki-roots = "1"
+sysinfo = "0.37"
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
+
+[profile.dev]
+debug = 0

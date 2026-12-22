@@ -1,0 +1,116 @@
+# NodeProxy 0.1.0
+
+用于集中管理自有及经授权的 Linux 服务器。主控 A 提供中文网页、PostgreSQL 数据库、安装包和 HTTPS 入口。每台节点服务器通过 Rust Agent 主动连接 A，使用本机 gRPC 管理 Xray-core。一次批量操作只涉及一台服务器。首版提供管理员代开通、手工记账和客户订阅。
+
+## 在服务器 A 部署
+
+准备一台 Debian 12/13 或 Ubuntu 22.04/24.04 主机，使用 AMD64 或 ARM64 CPU。安装 Docker Engine、Compose v2（支持 `--wait`）、OpenSSL 和 Bash。准备一个域名，将其 A 记录指向 A。有 AAAA 记录时确认 IPv6 同样可达。允许外部访问 A 的 TCP 80 和 443，预留这两个端口给 Caddy，并允许 WebSocket 长连接。
+
+将 Linux 发行包和 SHA256SUMS 上传到 A 的同一目录。用自己的域名替换示例域名。
+
+```bash
+grep 'linux.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf NodeProxy-0.1.0-linux.tar.gz
+cd NodeProxy
+sudo bash deploy.sh panel.example.com
+```
+
+首次运行会生成权限为 0600 的 `.env`，启动 PostgreSQL、主控和 Caddy，并显示初始管理员 admin 的随机密码。安装会拉取基础镜像。证书签发完成后，在浏览器访问自己的 HTTPS 域名。初次登录后请修改密码、绑定两步验证，并单独保管主密钥和验证器恢复资料。密码修改以数据库为准。
+
+- 重新运行 `sudo bash deploy.sh` 会使用原配置。若首次安装中断，可用 `sudo grep '^NP_ADMIN_PASSWORD=' .env` 查看初始密码。
+- `sudo docker compose ps` 查看服务状态，`sudo docker compose logs --tail 100 panel caddy` 检查启动、域名和证书问题。
+- 仅运行一个主控实例。不要将数据库、8080 或 Xray 管理端口发布到互联网。建议在边缘代理限制管理页面及 /api/ 的来源，保留节点使用的 /agent、/install.sh、/packages/ 和客户使用的 /sub/。
+- 主控容器内置前端和两套已编译的节点包。更换包或更新前端后重新构建主控镜像。
+
+## 接入 B、C、D
+
+1. 在「服务器管理」添加一台主机，填写可直接访问的公网 IP、名称、端口区间、分组和备注。每台主机单独注册。目前以公网地址和实际监听端口一一对应的机器为目标。
+2. 选定该服务器，点击「生成安装命令」，复制并在这台机器执行。需要 curl 和 root 或 sudo 权限。命令含 15 分钟有效的单次令牌，生成新命令会作废旧令牌。不要公开命令或把它写进公共脚本。
+3. 也可选择「SSH 自动安装」。确保 A 能访问该机器的 SSH 端口。用云厂商控制台核对相应主机公钥的 SHA256 指纹后，输入密码或未加密的 OpenSSH 私钥。支持 root 和具备免密 sudo 权限的账号。凭据仅在安装请求期间使用，不存入数据库。已有主机指纹变化时会拒绝连接。
+4. 安装器检查系统、架构、现有服务及 10085 端口，校验安装包摘要，启动两个 systemd 服务。检测到现有 3x-ui 或 Xray 时会退出。不会导入旧客户、覆盖旧服务或自动更改防火墙。已注册的机器可直接重新启动服务。
+5. B、C、D 需要能访问 A 的 TCP 443、域名解析服务以及借用站点。只为客户开放实际使用的业务 TCP 端口。云安全组和本机防火墙都需要检查。Agent 通过 WSS 主动连接 A，无需额外开放管理端口。
+
+在节点上排查状态时可执行
+
+```bash
+sudo systemctl status nodeproxy-agent nodeproxy-xray
+sudo journalctl -u nodeproxy-agent -u nodeproxy-xray -n 80 --no-pager
+```
+
+若注册令牌过期，可在主控重新生成该机器的命令并再次运行。请妥善保护 /etc/nodeproxy/agent.env 及 /var/lib/nodeproxy-agent。主控和 Agent 数据均加密保存。节点身份凭据和主控主密钥分开保管。不要将 Agent 数据库或身份文件复制到另一台使用中的机器。
+
+## 批量开通与客户交付
+
+- 在「节点管理」确认当前机器，再点「批量创建节点」。输入名称前缀、数量和起始端口。单批最多 100 条，默认 10 条，自动顺延并跳过占用端口。服务器端口区间默认为 20000–29999。
+- 每条使用独立端口、UUID、X25519 密钥对和 Short ID。默认 VLESS + TCP（RAW）+ REALITY，流控为 xtls-rprx-vision。借用站点留空时使用 www.apple.com，端口 443。域名字段无需填写协议或路径。Agent 从节点所在网络做 DNS、证书及 TLS 1.3 检查。预检确认后会再次核查端口。
+- 每条独立记录上行与下行之和。流量单位为 GiB，0 表示不限。有效期按创建时间加整天计算，0 天表示永久。可选 UTC 每月 1 日重置。续费延长未到期节点的截止日，永久或已到期的节点从续费时起算。续费会启用线路，额度耗尽时还需重置流量或提高额度。
+- 任务中心记录每条的结果，失败项可筛选后重试。Agent 定期重新核对配置。A 会检查新端口的 TCP 可达性；若仍不可达，检查云安全组、UFW 和端口映射后点击「重新检查公网端口」。TCP 检查不等于完整的 REALITY 握手。
+- 客户可选。可先建节点再选中多条分配给客户。勾选当前筛选范围内的节点即可批量复制或导出 CSV。单条可显示二维码。订阅是按客户汇总的 Base64 编码 VLESS 链接列表。重置订阅地址只撤销原订阅入口。已导出的凭据如有泄露，需同时重置 UUID 或密钥并重新交付。
+- 备注、链接、二维码和 CSV 可能包含客户资料或访问凭据。请私下交付。员工可管理客户、查看链接、开通及续期。服务器接入、删除节点、全局财务、备份和员工账号管理限管理员使用。
+- 费用以人民币分保存。节点售价是建议价格，续费按实际收款入账。首次开通收款、退款及服务器成本在「财务统计」录入，成本或退款填负数。
+- 仪表盘展示离线、核心错误、磁盘高使用率、端口不可达、到期前 7/3/1 天等站内提醒。网页每 5 秒刷新，Agent 通常每 10 秒采样。趋势图每 10 分钟记录一次，按小时汇总正向差值。删除或重置线路可能影响趋势图，不应将图表作为计费凭证。
+
+## 备份、恢复与升级
+
+启动后及每 24 小时生成一次加密备份，可在「系统设置」手动触发。文件位于 A 的 backups/，自动清理超过 7 天的本地备份。异地备份需自行安排。恢复需要原 NP_MASTER_KEY。恢复命令会事务性替换目标数据库内的配置和审计记录，先留存当前备份并停主控。以下文件名需替换为实际备份名。
+
+```bash
+sudo docker compose stop panel
+sudo docker compose run --rm --no-deps panel restore backups/nodeproxy-时间戳-编号.np
+sudo docker compose up -d --wait
+```
+
+从旧备份恢复可能重新启用历史账户或撤销后续变更。请核对客户、收款、已撤销凭据和节点状态。节点本地仍会执行缓存的到期和用量策略，重连后接收主控目标配置。主控断线期间新增的远程操作只有在重新连接后才会生效。
+
+主控升级前备份数据库并保留原版本。将新版程序包覆盖到原目录，保留 .env 和 backups/，执行 `sudo bash deploy.sh`。逐台在节点服务器上升级，重启会短暂中断连接。
+
+```bash
+sudo bash /opt/nodeproxy/update.sh
+# 需要退回上一版时
+sudo bash /opt/nodeproxy/update.sh rollback
+```
+
+升级脚本从注册的主控获取包并校验摘要。核心配置检查或 systemd 服务启动失败时尝试回退。升级后应从主控确认版本和心跳，再用一条实际链接验收。版本切换通过节点命令行操作。
+
+## 源码、接口与测试
+
+源码包可在具有 Docker Buildx 的 Linux 构建机执行 `bash deploy/build.sh` 生成两套 Linux 二进制和前端资源。直接在源码目录执行 `sudo bash deploy.sh panel.example.com` 时也会在缺少资源时触发构建。编译需下载 Rust、Zig、npm 依赖和锁定版本的官方 Xray 压缩包。内存较小的机器建议用预编译发行包。
+
+本地开发使用 Rust 1.99、Node.js 24 或更高版本和专用 PostgreSQL。前端开发服务器把 /api 和 /sub 转到本机 8080。
+
+```bash
+cargo build --locked
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+(cd web && npm ci && npm run build)
+export DATABASE_URL='postgresql://用户:密码@127.0.0.1:5432/nodeproxy'
+export NP_URL=http://127.0.0.1:8080
+export NP_MASTER_KEY=$(openssl rand -hex 32)
+export NP_ADMIN_PASSWORD=$(openssl rand -hex 16)
+cargo run --locked --bin panel
+```
+
+保留 NP_MASTER_KEY 供后续启动使用。开发模式只允许回环地址。发布模式使用 HTTPS。数据库迁移位于 migrations/，Rust 构建时从 proto/ 生成 tonic 客户端，无需手动安装 protoc。
+
+| 入口 | 用途 |
+|---|---|
+| POST /api/v1/login | 账号、密码及可选动态验证码，返回 HttpOnly 会话 Cookie |
+| GET /api/v1/state?server=机器编号 | 主控概览、选定服务器的节点、任务和权限范围内的经营数据 |
+| POST /api/v1/action | 通过 op 字段执行 preview、create、edit、enable、disable、renew 等操作 |
+| POST /api/v1/logout | 撤销当前会话 |
+| GET /sub/令牌 | 按客户读取已同步的有效节点 |
+| WSS /agent | Agent 注册、配置同步、预检和心跳 |
+| GET /health | 主控存活检查 |
+
+管理接口要求 X-NodeProxy 请求头，写入使用 JSON。创建流程先提交 preview，再以相同参数、返回的 ports 和新的 UUID 请求编号 rid 提交 create。单机最近 100 个任务可按 rid 去重。完整调用示例见 tests/smoke.mjs。
+
+集成测试仅使用专用空数据库。准备 Xray-core v26.12.22 可执行文件，设置 XRAY_BIN、TEST_DATABASE_URL、TEST_KEY（64 个十六进制字符）和 TEST_PASSWORD（至少 12 位），执行 `node tests/smoke.mjs`。使用新的 TEST_WORKDIR 可隔离每套环境。可选的 TEST_RESTORE_DB 必须指向另一套可覆盖的测试数据库。测试启动两个回环地址上的 Agent 和核心，以及一个独立 Xray 客户端。仅在测试配置中允许访问本机回显服务。测试会访问默认借用站点。
+
+## 已知边界
+
+- 发行前在 Windows 上使用真实 PostgreSQL 和 Xray-core 完成了双 Agent、100 条入站、REALITY 客户端转发、用量、限额、续费、权限、订阅、重启与恢复测试。SSH 使用模拟主机验证认证和冲突处理。Linux AMD64/ARM64 已交叉编译，尚未在真实 Linux 主机上验证 Docker、systemd、自动证书、云防火墙或公网接入。先用一台新机器小批试运行。
+- 额度检查按采样周期执行，超额和跨重启未采样流量存在误差。停用移除入站、阻止新连接，已有长连接的断开时间取决于核心。在线 IP 是近期活动记录。未提供严格设备数限制或支付级精确计费。
+- 当前采用单主控、加密记录和内存缓存。每次同步按服务器保存，尚未完成 100 台服务器同时在线的负载测试、跨主控容灾和独立安全审计。
+- 高级出站分流、在线支付、客户登录、代理商、机器人通知和 3x-ui 数据迁移不在本版内。不要直接接管运行中的旧机器。
+
+本项目通过 gRPC 调用 [Xray-core v26.12.22](https://github.com/XTLS/Xray-core/tree/v26.12.22)。随附的 protobuf 文件和 Xray-core 来自该版本，许可证见 [MPL-2.0](proto/LICENSE)。本次 Linux 发行包中的 Xray 二进制由该版本未修改源码使用 Go 1.27.3 构建。协议和接口以 [Xray API 文档](https://xtls.github.io/config/api.html) 及 [REALITY 配置说明](https://xtls.github.io/config/transports/reality.html) 为依据。

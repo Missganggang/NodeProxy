@@ -1,0 +1,22 @@
+[Unit]
+Description=NodeProxy Agent
+After=network-online.target nodeproxy-xray.service
+Wants=network-online.target nodeproxy-xray.service
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/nodeproxy
+StateDirectory=nodeproxy-agent
+StateDirectoryMode=0700
+EnvironmentFile=/etc/nodeproxy/agent.env
+ExecStart=/opt/nodeproxy/agent
+Restart=always
+RestartSec=4
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

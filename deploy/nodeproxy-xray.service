@@ -1,0 +1,19 @@
+[Unit]
+Description=NodeProxy Xray core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/nodeproxy
+ExecStart=/opt/nodeproxy/xray run -c /opt/nodeproxy/xray.json
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=strict
+LimitNOFILE=262144
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+{
+  "name": "nodeproxy-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "vue": "^3.5.0",
+    "lucide-vue-next": "^0.525.0",
+    "qrcode": "^1.5.4",
+    "element-plus": "^2.11.0",
+    "echarts": "^6.0.0"
+  },
+  "devDependencies": {
+    "vite": "^7.3.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "typescript": "~5.9.3",
+    "vue-tsc": "^3.0.0",
+    "@types/qrcode": "^1.5.5"
+  }
+}

@@ -1,0 +1,12 @@
+/target
+/bin
+/release
+node_modules
+web/dist
+.env
+.local
+*.db*
+*.log
+backups/
+*.tsbuildinfo
+deploy/packages

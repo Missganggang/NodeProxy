@@ -1,0 +1,9 @@
+*
+!web/
+web/*
+!web/dist/
+!bin/
+!deploy/
+deploy/*
+!deploy/packages/
+!Dockerfile

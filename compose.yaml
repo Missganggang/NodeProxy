@@ -1,0 +1,54 @@
+name: nodeproxy
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: nodeproxy
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d nodeproxy"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - pg:/var/lib/postgresql/data
+  panel:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NP_URL: https://${DOMAIN:?}
+      NP_MASTER_KEY: ${NP_MASTER_KEY:?}
+      NP_ADMIN_PASSWORD: ${NP_ADMIN_PASSWORD:?}
+      NP_BIND: 0.0.0.0:8080
+      DATABASE_URL: postgresql://postgres:${DB_PASSWORD:?}@db/nodeproxy
+    volumes:
+      - ./backups:/app/backups
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - tls:/data
+    depends_on:
+      panel:
+        condition: service_healthy
+volumes:
+  pg:
+  tls:

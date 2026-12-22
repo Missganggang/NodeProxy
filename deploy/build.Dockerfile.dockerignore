@@ -1,0 +1,12 @@
+*
+!Cargo.lock
+!Cargo.toml
+!build.rs
+!proto/
+!src/
+!migrations/
+!deploy/
+deploy/packages/
+!web/
+web/dist/
+web/node_modules/
