@@ -26,13 +26,13 @@ pub struct Input {
     quota: u64,
     monthly: bool,
     customer: String,
+    exit_id: Option<String>,
     price: i64,
     port: u16,
     user: String,
     pin: String,
     password: String,
     private_key: bool,
-    contact: String,
     code: String,
     secret: String,
 }
@@ -57,11 +57,73 @@ fn editable_host(a: &App, h: &str) -> Result<()> {
     );
     Ok(())
 }
+fn save_exit(app: &App, s: &mut Server, v: &Input) -> Result<String> {
+    let name = label(&v.name)?;
+    let host = v.host.trim();
+    ensure!(!host.is_empty() && v.port > 0, "请填写 SOCKS5 地址和端口");
+    let host = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        editable_host(app, host)?;
+        ip.to_canonical().to_string()
+    } else {
+        normalize_site(host)?
+    };
+    let key = if v.id.is_empty() {
+        id()
+    } else {
+        ensure!(s.exits.contains_key(&v.id), "落地不存在");
+        v.id.clone()
+    };
+    ensure!(
+        !s.exits.iter().any(|(k, e)| *k != key && e.name == name),
+        "落地名称已存在"
+    );
+    let mut password = v.password.clone();
+    if !v.user.is_empty()
+        && password.is_empty()
+        && let Some(old) = s.exits.get(&key)
+        && (old.host.as_str(), old.port, &old.user) == (host.as_str(), v.port, &v.user)
+    {
+        password = old.password.clone();
+    }
+    ensure!(
+        v.user.is_empty() == password.is_empty() && v.user.len() <= 255 && password.len() <= 255,
+        "请同时填写用户名和密码，或同时留空。变更地址、端口或用户名后请重新输入密码，每项最多 255 字节"
+    );
+    let revision = s
+        .exits
+        .get(&key)
+        .filter(|e| {
+            e.host == host && e.port == v.port && e.user == v.user && e.password == password
+        })
+        .map(|e| e.revision.clone())
+        .unwrap_or_else(id);
+    s.exits.insert(
+        key.clone(),
+        Socks5 {
+            name: name.into(),
+            host,
+            port: v.port,
+            user: v.user.clone(),
+            password,
+            revision,
+        },
+    );
+    Ok(key)
+}
+fn check_exit(s: &Server, exit: &str) -> Result<()> {
+    if !exit.is_empty() {
+        ensure!(s.exits.contains_key(exit), "请选择当前服务器的 SOCKS5 落地");
+        ensure!(
+            s.report.routing,
+            "请先在节点服务器升级 Agent 和 Xray 配置，再绑定 SOCKS5"
+        );
+    }
+    Ok(())
+}
 async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value> {
     let op = v.op.as_str();
     ensure!(
         v.note.len() <= 2000
-            && v.contact.len() <= 256
             && v.price.unsigned_abs() <= 100_000_000_000
             && v.site.len() <= 253
             && v.days >= 0
@@ -87,8 +149,8 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
             | "remove-account"
             | "password"
             | "totp"
-            | "customer"
-            | "remove-customer"
+            | "subscription"
+            | "remove-subscription"
             | "rotate-sub"
             | "ledger"
             | "template"
@@ -135,7 +197,7 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
                     acc.totp = v.secret;
                 }
             }
-            "customer" => {
+            "subscription" => {
                 let mut c = if v.id.is_empty() {
                     Customer {
                         id: id(),
@@ -143,24 +205,22 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
                         ..Default::default()
                     }
                 } else {
-                    m.customers.get(&v.id).context("客户不存在")?.clone()
+                    m.customers.get(&v.id).context("订阅不存在")?.clone()
                 };
                 c.name = label(&v.name)?.into();
-                c.contact = v.contact;
-                c.note = v.note;
                 m.customers.insert(c.id.clone(), c);
             }
-            "remove-customer" => {
+            "remove-subscription" => {
                 ensure!(
                     !d.servers
                         .values()
                         .any(|s| s.lines.iter().any(|l| l.customer == v.id)),
-                    "客户仍有关联节点"
+                    "请先移除此订阅中的节点"
                 );
                 m.customers.remove(&v.id);
             }
             "rotate-sub" => {
-                m.customers.get_mut(&v.id).context("客户不存在")?.sub = token();
+                m.customers.get_mut(&v.id).context("订阅不存在")?.sub = token();
             }
             "ledger" => {
                 ensure!(admin && v.price != 0, "仅管理员可登记非零金额");
@@ -302,10 +362,47 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
             .await?;
         return Ok(ok);
     }
-    ensure!(
-        v.customer.is_empty() || d.meta.customers.contains_key(&v.customer),
-        "客户不存在"
-    );
+    if matches!(op, "socks" | "remove-socks") {
+        ensure!(admin, "仅管理员可管理 SOCKS5 落地");
+        let key = if op == "socks" {
+            save_exit(a, &mut s, &v)?
+        } else {
+            ensure!(
+                !s.lines.iter().any(|l| l.exit_id == v.id),
+                "请先更换或解除已绑定节点的落地"
+            );
+            s.exits.remove(&v.id).context("落地不存在")?;
+            v.id.clone()
+        };
+        let items: Vec<_> = s
+            .lines
+            .iter()
+            .filter(|l| l.exit_id == key)
+            .map(|l| (l.id.clone(), l.name.clone(), "等待同步".into()))
+            .collect();
+        if items.is_empty() {
+            a.commit(&mut d, Some(s), None, Some((&user, op, &key)))
+                .await?;
+            return Ok(json!({"id":key}));
+        }
+        s.enqueue(id(), op, items);
+        a.commit(&mut d, Some(s.clone()), None, Some((&user, op, &key)))
+            .await?;
+        if let Some((_, peer)) = a.peers.lock().await.get(&s.id) {
+            let _ = peer.try_send(Down::sync(s.config()));
+        }
+        return Ok(json!({"id":key}));
+    }
+    if op == "assign" {
+        ensure!(
+            v.customer.is_empty() || d.meta.customers.contains_key(&v.customer),
+            "订阅不存在"
+        );
+    }
+    if matches!(op, "bind-exit" | "create" | "preview" | "edit") {
+        ensure!(op != "bind-exit" || v.exit_id.is_some(), "请选择出站方式");
+        check_exit(&s, v.exit_id.as_deref().unwrap_or_default())?;
+    }
     if op != "preview" {
         uuid::Uuid::parse_str(&v.rid).context("缺少请求 ID")?;
         if let Some(j) = s.jobs.iter().find(|j| j.id == v.rid) {
@@ -377,11 +474,9 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
         ensure!(edit || ports == v.ports, "端口占用已改变，请重新预览");
         d = a.data.lock().await;
         s = d.servers.get(&v.server).context("服务器不存在")?.clone();
+        check_exit(&s, v.exit_id.as_deref().unwrap_or_default())?;
         ensure!(
-            s.rev == rev
-                && s.lo <= start
-                && s.hi >= *ports.last().unwrap()
-                && (v.customer.is_empty() || d.meta.customers.contains_key(&v.customer)),
+            s.rev == rev && s.lo <= start && s.hi >= *ports.last().unwrap(),
             "配置已改变，请重新预览"
         );
         let mut seq = 1;
@@ -413,7 +508,9 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
             l.quota = v.quota;
             l.note = v.note.clone();
             l.price = v.price;
-            l.customer = v.customer.clone();
+            if let Some(exit) = &v.exit_id {
+                l.exit_id = exit.clone();
+            }
             l.expires = if edit {
                 v.expires
             } else if v.days == 0 {
@@ -449,6 +546,7 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
                     l.sid = hex::encode(random::<8>())
                 }
                 "assign" => l.customer = v.customer.clone(),
+                "bind-exit" => l.exit_id = v.exit_id.clone().context("请选择出站方式")?,
                 "renew" => {
                     ensure!(v.days > 0 && v.price >= 0, "续期天数无效");
                     l.expires = l.expires.max(now()) + v.days * 86400;
@@ -481,7 +579,7 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
     a.commit(&mut d, Some(s.clone()), meta, Some((&user, op, &detail)))
         .await?;
     if let Some((_, peer)) = a.peers.lock().await.get(&s.id) {
-        let _ = peer.try_send(Down::Sync(s.config()));
+        let _ = peer.try_send(Down::sync(s.config()));
     }
     Ok(ret)
 }

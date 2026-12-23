@@ -224,10 +224,11 @@ async fn state(State(a): State<App>, headers: HeaderMap, Query(f): Query<Filter>
                 .map(|j| json!({"server":s.name,"sid":s.id,"job":j}))
         })
         .collect();
-    let customers:Vec<_>=m.customers.values().map(|c|json!({"id":c.id,"name":c.name,"contact":c.contact,"note":c.note,"last":c.last,"hits":c.hits,"sub":format!("{}/sub/{}",a.url,c.sub),"count":d.servers.values().flat_map(|s|&s.lines).filter(|l|l.customer==c.id).count()})).collect();
+    let customers:Vec<_>=m.customers.values().map(|c|json!({"id":c.id,"name":c.name,"last":c.last,"hits":c.hits,"sub":format!("{}/sub/{}",a.url,c.sub),"count":d.servers.values().flat_map(|s|&s.lines).filter(|l|l.customer==c.id).count()})).collect();
     Ok(Json(
         json!({"user":user,"admin":admin,"otp":!m.accounts[&user].totp.is_empty(),
  "accounts":if admin{m.accounts.keys().collect::<Vec<_>>()}else{vec![]},
+ "exits":s.map(|s|s.exit_views(admin)).unwrap_or_default(),
  "servers":d.servers.values().map(Server::summary).collect::<Vec<_>>(),"selected":s.map(|s|&s.id),"lines":s.map(|s|s.views()).unwrap_or_default(),
  "jobs":jobs,"customers":customers,"templates":m.templates.values().collect::<Vec<_>>(),"logs":logs,
  "ledger":if admin{&m.ledger[..]}else{&[]},"version":VERSION,"xray":XRAY}),

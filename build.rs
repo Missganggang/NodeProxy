@@ -9,6 +9,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg,
             &[
                 "proto/app/proxyman/command/command.proto",
+                "proto/app/router/command/command.proto",
+                "proto/app/router/config.proto",
+                "proto/proxy/socks/config.proto",
                 "proto/app/stats/command/command.proto",
                 "proto/transport/internet/reality/config.proto",
                 "proto/proxy/vless/inbound/config.proto",

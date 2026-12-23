@@ -48,8 +48,12 @@ echo NP_FETCH
 tmp=$(mktemp -d)
 trap 'rm -f "$tmp/nodeproxy.tar.gz" "$tmp/nodeproxy.sha256"; rmdir "$tmp" || true' EXIT
 cd "$tmp"
-curl -fsSL --retry 3 "$base/packages/$arch/nodeproxy.tar.gz" -o nodeproxy.tar.gz
-curl -fsSL --retry 3 "$base/packages/$arch/nodeproxy.sha256" -o nodeproxy.sha256
+echo "正在从主控下载 $arch 节点包，连续 45 秒低于 512 B/s 将重试。"
+curl -fSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 1800 --speed-limit 512 --speed-time 45 --retry 2 \
+  "$base/packages/$arch/nodeproxy.tar.gz" -o nodeproxy.tar.gz ||
+  { echo '节点包下载失败，请检查此服务器到主控的网络。' >&2; exit 23; }
+echo '正在校验节点包'
+curl -fsSL --connect-timeout 15 --max-time 45 --retry 2 "$base/packages/$arch/nodeproxy.sha256" -o nodeproxy.sha256
 sha256sum --check --strict nodeproxy.sha256
 install -d -m 755 /opt/nodeproxy /etc/nodeproxy
 tar xzf nodeproxy.tar.gz -C /opt/nodeproxy --no-same-owner

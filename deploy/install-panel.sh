@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NodeProxy v0.1.1 · panel host only
+# NodeProxy v0.1.2 · panel host only
 set -Eeuo pipefail
 
 fail() { printf 'NodeProxy 安装停止，%s\n' "$*" >&2; exit 1; }
@@ -65,9 +65,9 @@ main() {
   [[ $EUID -eq 0 ]] || fail '请使用 root，或把命令末尾的 bash 改成 sudo bash。'
   [[ $# -le 1 ]] || fail '只需输入一个面板域名。'
   umask 022
-  local dest=/opt/nodeproxy-panel version=0.1.1
+  local dest=/opt/nodeproxy-panel version=0.1.2
   file=NodeProxy-$version-linux.tar.gz
-  local digest=1d4214fcf097f68e4a7eec0194652d353672abf74fe2b6155a55e792c598f3f6
+  local digest=f09eed786d2ccc20a931b21ae8bf2d7787eb5a926eb446461e4f735f0b181559
   local base=https://github.com/Missganggang/NodeProxy/releases/download/v$version
   local domain=${1:-} stored='' arch first=1 upgrading=0
   [[ -f /etc/os-release ]] || fail '无法识别系统。'
@@ -85,9 +85,11 @@ main() {
   if [[ -e $dest || -L $dest ]]; then
     [[ ! -L $dest && -f $dest/.nodeproxy-release && ! -L $dest/.nodeproxy-release && ! -L $dest/.env ]] ||
       fail "$dest 并非受支持的一键安装目录，已保留原文件。"
-    case $(cat "$dest/.nodeproxy-release") in
+    local installed
+    installed=$(cat "$dest/.nodeproxy-release")
+    case "$installed" in
       "$version") ;;
-      0.1.0)
+      0.1.0|0.1.1)
         [[ -f $dest/.env ]] || fail '找不到上一版 .env，请先找回原始配置和密钥。'
         upgrading=1
         ;;
@@ -136,7 +138,7 @@ main() {
     for item in web proto deploy "${files[@]}"; do
       [[ ! -L $dest/$item ]] || fail "检测到符号链接 $item，请手动升级。"
     done
-    backup=$(mktemp /opt/nodeproxy-panel-v0.1.0.XXXXXXXX.tar.gz)
+    backup=$(mktemp "/opt/nodeproxy-panel-v$installed.XXXXXXXX.tar.gz")
     tar -C "$dest" -czf "$backup" "${files[@]}"
     printf '旧版程序已保存到 %s。将保留原配置和数据。\n' "$backup"
     # The pinned release archive contains program files only. Keep .env,

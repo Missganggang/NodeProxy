@@ -25,6 +25,7 @@ pub struct Server {
     pub install: String,
     pub rev: u64,
     pub lines: Vec<Line>,
+    pub exits: BTreeMap<String, Socks5>,
     pub jobs: Vec<Job>,
     pub report: Report,
     pub seen: i64,
@@ -42,11 +43,32 @@ pub struct Job {
 impl Server {
     pub fn config(&self) -> Config {
         Config {
+            exits: self
+                .exits
+                .iter()
+                .filter(|(id, _)| self.lines.iter().any(|l| &l.exit_id == *id))
+                .map(|(id, exit)| (id.clone(), exit.clone()))
+                .collect(),
             rev: self.rev,
             handoff: String::new(),
             lines: self.lines.clone(),
             baseline: self.report.usage.clone(),
         }
+    }
+    pub fn exit_views(&self, admin: bool) -> Vec<Value> {
+        self.exits
+            .iter()
+            .map(|(id, exit)| {
+                let mut item = json!({"id":id,"name":exit.name,
+                "count":self.lines.iter().filter(|l| l.exit_id==*id).count()});
+                if admin {
+                    item["host"] = json!(exit.host);
+                    item["port"] = json!(exit.port);
+                    item["user"] = json!(exit.user);
+                }
+                item
+            })
+            .collect()
     }
     pub fn online(&self) -> bool {
         self.seen > now() - 35
@@ -115,7 +137,7 @@ impl Server {
         json!({"id":self.id,"name":self.name,"host":self.host,"connect_domain":self.connect_domain,"group":self.group,"note":self.note,"lo":self.lo,"hi":self.hi,
  "online":online,"seen":self.seen,"registered":!self.key.is_empty(),"install":self.install,"count":self.lines.len(),
  "users":users,"used":used,"cpu":self.report.cpu,"disk":self.report.disk,"ram":self.report.memory,"error":self.report.error,
- "version":self.report.version,"xray":self.report.xray,"firewall":self.report.firewall,"uptime":self.report.uptime,
+ "version":self.report.version,"routing":self.report.routing,"xray":self.report.xray,"firewall":self.report.firewall,"uptime":self.report.uptime,
  "alerts":alerts,"trend":self.trend,"pending":self.rev!=self.report.rev})
     }
     pub fn views(&self) -> Vec<Value> {
@@ -123,7 +145,7 @@ impl Server {
  let u=self.report.usage.get(&l.id).cloned().unwrap_or_default();
  let state=if !self.online(){"离线"}else if !self.report.error.is_empty(){"核心异常"}else if self.report.rev!=self.rev{"同步中"}else{&u.status};
  json!({"id":l.id,"name":l.name,"port":l.port,"site":l.site,"site_port":l.site_port,"enabled":l.enabled,
- "expires":l.expires,"quota":l.quota,"monthly":l.monthly,"customer":l.customer,"note":l.note,"created":l.created,
+ "expires":l.expires,"quota":l.quota,"monthly":l.monthly,"customer":l.customer,"exit_id":l.exit_id,"note":l.note,"created":l.created,
  "price":l.price,"up":u.up,"down":u.down,"last":u.last,"ips":u.ips,"status":state,"error":u.error,
  "link":l.link(self.endpoint()),"reachable":self.checks.get(&l.id)})
  }).collect()

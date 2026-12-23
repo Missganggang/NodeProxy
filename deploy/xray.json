@@ -7,7 +7,8 @@
     "listen": "127.0.0.1:10085",
     "services": [
       "HandlerService",
-      "StatsService"
+      "StatsService",
+      "RoutingService"
     ]
   },
   "stats": {},
@@ -21,7 +22,9 @@
     }
   },
   "inbounds": [],
+  "routing": { "rules": [] },
   "outbounds": [
+    { "protocol": "freedom", "tag": "unrouted", "settings": { "firewall": [{ "action": "block" }] } },
     {
       "protocol": "freedom",
       "tag": "direct",

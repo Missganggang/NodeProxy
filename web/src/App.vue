@@ -6,6 +6,7 @@ import {
   LayoutDashboard,
   Server,
   Network,
+  Route,
   Users,
   SlidersHorizontal,
   Rss,
@@ -46,7 +47,7 @@ const menus = [
   '仪表盘',
   '服务器管理',
   '节点管理',
-  '客户管理',
+  'SOCKS5 落地',
   '配置模板',
   '订阅管理',
   '财务统计',
@@ -58,7 +59,7 @@ const icons = [
   LayoutDashboard,
   Server,
   Network,
-  Users,
+  Route,
   SlidersHorizontal,
   Rss,
   Wallet,
@@ -74,8 +75,11 @@ const titles: any = {
   create: '批量创建节点',
   edit: '编辑节点',
   renew: '续费',
-  assign: '分配客户',
-  customer: '客户资料',
+  assign: '加入订阅',
+  subscription: '订阅分组',
+  socks: 'SOCKS5 落地',
+  'bind-exit': '更换落地',
+  'remove-socks': '删除落地',
   template: '配置模板',
   ledger: '登记收支',
   password: '修改密码',
@@ -92,7 +96,7 @@ const titles: any = {
   uuid: '重置 UUID',
   retry: '重试失败项',
   'rotate-sub': '重置订阅',
-  'remove-customer': '删除客户',
+  'remove-subscription': '删除订阅',
   'remove-template': '删除模板',
   'remove-account': '删除账号',
   backup: '立即备份',
@@ -121,11 +125,16 @@ const data = ref<any>(),
 const servers = computed<any[]>(() => data.value?.servers || [])
 const server = computed<any>(() => servers.value.find((s) => s.id === sid.value))
 const lines = computed<any[]>(() => data.value?.lines || [])
+const exits = computed<any[]>(() => data.value?.exits || [])
+const resume = ref<{ kind: string; fields: any }>()
+function exitName(id: string) {
+  return id ? exits.value.find((e) => e.id === id)?.name || '落地不可用' : '服务器直连'
+}
 const shown = computed(() =>
   lines.value.filter(
     (l) =>
       (!filter.value || l.status === filter.value) &&
-      [l.name, l.port, l.note, customer(l.customer)]
+      [l.name, l.port, l.note, exitName(l.exit_id)]
         .join(' ')
         .toLowerCase()
         .includes(search.value.trim().toLowerCase()),
@@ -136,7 +145,9 @@ const alerts = computed(() =>
   servers.value.flatMap((s) =>
     [
       ...(!s.online ? [{ name: s.name, message: s.registered ? '心跳中断' : '等待安装' }] : []),
-      ...(s.error || s.disk >= 90 ? [{ name: s.name, message: s.error || '磁盘使用超过 90%' }] : []),
+      ...(s.error || s.disk >= 90
+        ? [{ name: s.name, message: s.error || '磁盘使用超过 90%' }]
+        : []),
       ...s.alerts.map((a) => ({ ...a, name: s.name + ' / ' + a.name })),
     ].map((a) => ({ ...a, id: s.id })),
   ),
@@ -151,7 +162,7 @@ const stats = computed(() => [
   { title: '在线用户', value: sum(servers.value, 'users'), icon: Users },
   { title: '当前累计流量', value: bytes(sum(servers.value, 'used')), icon: ArrowDownUp },
 ])
-const customers = computed<any[]>(() => data.value?.customers || [])
+const subscriptions = computed<any[]>(() => data.value?.customers || [])
 const jobs = computed(() => [...data.value.jobs].sort((a, b) => b.job.at - a.job.at))
 const currentJob = computed(() => jobs.value.find((j) => j.job.id === batchId.value)?.job)
 const cash = computed(() => [
@@ -167,9 +178,6 @@ const cash = computed(() => [
 ])
 function sum(list: any[], key: string) {
   return list.reduce((n, x) => n + x[key], 0)
-}
-function customer(id: string) {
-  return customers.value.find((c) => c.id === id)?.name || '未分配'
 }
 function bytes(n: number) {
   if (!n) return '0 B'
@@ -277,12 +285,28 @@ async function guard(task: () => Promise<void>) {
   }
 }
 function close() {
+  resume.value = undefined
   modal.value = ''
   form.value = {}
   ports.value = []
   cmd.value = ''
   qr.value = ''
   error.value = ''
+}
+function addExit() {
+  resume.value = { kind: modal.value, fields: form.value }
+  modal.value = 'socks'
+  error.value = ''
+  form.value = { name: '', host: '', port: 1080, user: '', password: '' }
+}
+function dismiss(exitId?: string) {
+  const previous = resume.value
+  close()
+  if (previous) {
+    modal.value = previous.kind
+    form.value = previous.fields
+    if (exitId) form.value.exit_id = exitId
+  }
 }
 function open(kind: string, row: any = {}) {
   close()
@@ -297,12 +321,13 @@ function open(kind: string, row: any = {}) {
     site: '',
     site_port: 443,
     monthly: false,
+    exit_id: kind === 'bind-exit' ? '__choose' : '',
     customer: '',
     price: 0,
     name: kind === 'create' ? server.value?.name : '',
     note: '',
-    port: 22,
-    user: 'root',
+    port: kind === 'socks' ? 1080 : 22,
+    user: kind === 'socks' ? '' : 'root',
     ...row,
     gb: (row.quota || 0) / 2 ** 30,
     yuan: (row.price || 0) / 100,
@@ -385,6 +410,11 @@ function applyTemplate(v: string) {
 }
 function fields() {
   const f = { ...form.value }
+  if (modal.value === 'assign' && f.customer === '__remove') f.customer = ''
+  if (modal.value === 'socks') {
+    const { id, name, host, port, user, password } = f
+    return { id, name, host, port, user, password }
+  }
   f.quota = Math.round(f.gb * 2 ** 30)
   f.price = Math.round(f.yuan * 100)
   f.expires = f.expiresAt ? Math.round(new Date(f.expiresAt).getTime() / 1000) : 0
@@ -404,7 +434,7 @@ async function submit() {
     ) {
       try {
         await ElMessageBox.confirm(
-          '连接地址将改变。已发出的二维码不会自动更新，请让客户重新导入或刷新订阅。',
+          '连接地址将改变。已发出的二维码不会自动更新，需要重新导入或刷新订阅。',
           '确认更换连接地址',
           { confirmButtonText: '保存', cancelButtonText: '取消', type: 'warning' },
         )
@@ -419,6 +449,12 @@ async function submit() {
     }
     const result = await api(op, { ...f, ports: ports.value })
     if (!result) return
+    if (op === 'socks' && resume.value) {
+      await load()
+      dismiss(result.id)
+      toast.success('已保存并选中落地')
+      return
+    }
     close()
     await load(op === 'server' ? result.id : sid.value)
     selected.value = []
@@ -457,7 +493,7 @@ async function act(op: string, params: any = {}, confirm = true) {
 }
 function batch(op: string) {
   if (!op) return
-  if (['renew', 'assign'].includes(op)) open(op)
+  if (['renew', 'assign', 'bind-exit'].includes(op)) open(op)
   else act(op, { ids: selected.value })
 }
 function download() {
@@ -467,11 +503,11 @@ function download() {
     return '"' + s.replaceAll('"', '""') + '"'
   }
   const rows = [
-    ['节点', '端口', '客户', '状态', '流量', '到期', '链接'],
+    ['节点', '端口', '落地', '状态', '流量', '到期', '链接'],
     ...checked.value.map((l) => [
       l.name,
       l.port,
-      customer(l.customer),
+      exitName(l.exit_id),
       l.status,
       bytes(l.up + l.down),
       l.expires ? date(l.expires) : '永久',
@@ -480,7 +516,9 @@ function download() {
   ]
   const a = document.createElement('a')
   a.href = URL.createObjectURL(
-    new Blob(['\uFEFF' + rows.map((r) => r.map(quote).join(',')).join('\r\n')], { type: 'text/csv' }),
+    new Blob(['\uFEFF' + rows.map((r) => r.map(quote).join(',')).join('\r\n')], {
+      type: 'text/csv',
+    }),
   )
   a.download = 'NodeProxy.csv'
   a.click()
@@ -586,7 +624,7 @@ function stateClass(t: string) {
           <h1>{{ menus[page] }}</h1>
           <div class="fill"></div>
           <select
-            v-if="[1, 2].includes(page) && server"
+            v-if="[1, 2, 3].includes(page) && server"
             class="switcher"
             :value="sid"
             @change="selectServer(($event.target as HTMLSelectElement).value)"
@@ -604,9 +642,18 @@ function stateClass(t: string) {
           >
             <Plus />批量创建节点
           </button>
-          <button v-if="page === 3" class="primary" @click="open('customer')"><Plus />添加客户</button>
-          <button v-if="page === 4" class="primary" @click="open('template')"><Plus />新建模板</button>
-          <button v-if="page === 6" class="primary" @click="open('ledger')"><Plus />登记收支</button>
+          <button v-if="page === 3 && server && data.admin" class="primary" @click="open('socks')">
+            <Plus />添加落地
+          </button>
+          <button v-if="page === 5" class="primary" @click="open('subscription')">
+            <Plus />新建订阅
+          </button>
+          <button v-if="page === 4" class="primary" @click="open('template')">
+            <Plus />新建模板
+          </button>
+          <button v-if="page === 6" class="primary" @click="open('ledger')">
+            <Plus />登记收支
+          </button>
         </div>
         <template v-if="page === 0">
           <div class="grid stats">
@@ -622,7 +669,9 @@ function stateClass(t: string) {
             <article>
               <h3>流量趋势 <small>最近 24 小时 · MiB</small></h3>
               <Trend :servers="servers" />
-              <div class="over" v-if="!servers.some((s) => s.trend.length > 1)">等待第二次流量采样</div>
+              <div class="over" v-if="!servers.some((s) => s.trend.length > 1)">
+                等待第二次流量采样
+              </div>
             </article>
             <article>
               <h3>
@@ -642,7 +691,9 @@ function stateClass(t: string) {
         <article v-if="page === 0 || page === 1">
           <h3>
             服务器列表 <small>{{ servers.length }} 台</small
-            ><button class="text" v-if="page === 0" @click="go(1)">管理服务器 <ArrowUpRight /></button>
+            ><button class="text" v-if="page === 0" @click="go(1)">
+              管理服务器 <ArrowUpRight />
+            </button>
           </h3>
           <div class="table" v-if="servers.length">
             <table>
@@ -696,11 +747,14 @@ function stateClass(t: string) {
         <article v-if="page === 1 && server">
           <h3>
             {{ server.name }} <small>{{ server.host }}</small
-            ><button v-if="data.admin" class="text" @click="open('server', server)">编辑资料</button>
+            ><button v-if="data.admin" class="text" @click="open('server', server)">
+              编辑资料
+            </button>
           </h3>
           <div class="pad">
             <p>
-              端口区间　{{ server.lo }} – {{ server.hi }}　 ·　 最近心跳　{{ date(server.seen) }}　 ·　
+              端口区间　{{ server.lo }} – {{ server.hi }}　 ·　 最近心跳　{{ date(server.seen) }}　
+              ·　
               {{ server.note || '无备注' }}
             </p>
             <p v-if="server.registered">
@@ -724,7 +778,9 @@ function stateClass(t: string) {
               <button class="primary" @click="ticket"><Terminal />安装与迁移命令</button
               ><button v-if="!server.registered" @click="open('ssh')">SSH 自动安装</button>
             </div>
-            <button v-if="server.online" @click="act('recheck', {}, false)">重新检查公网端口</button>
+            <button v-if="server.online" @click="act('recheck', {}, false)">
+              重新检查公网端口
+            </button>
           </div>
         </article>
         <template v-if="page === 2">
@@ -752,7 +808,7 @@ function stateClass(t: string) {
             <article>
               <div class="toolbar tools">
                 <label class="search"
-                  ><Search /><input v-model="search" placeholder="搜索节点、端口、客户或备注"
+                  ><Search /><input v-model="search" placeholder="搜索节点、端口、落地或备注"
                 /></label>
                 <select v-model="filter">
                   <option value="">全部状态</option>
@@ -763,7 +819,10 @@ function stateClass(t: string) {
                   </option>
                 </select>
                 <div class="fill"></div>
-                <button :disabled="!checked.length" @click="copy(checked.map((l) => l.link).join('\n'))">
+                <button
+                  :disabled="!checked.length"
+                  @click="copy(checked.map((l) => l.link).join('\n'))"
+                >
                   <Copy />复制链接
                 </button>
                 <button :disabled="!checked.length" @click="download"><Download />CSV</button>
@@ -777,6 +836,7 @@ function stateClass(t: string) {
                   <option value="">批量操作 {{ checked.length || '' }}</option>
                   <option
                     v-for="op in [
+                      'bind-exit',
                       'assign',
                       'renew',
                       'enable',
@@ -804,7 +864,7 @@ function stateClass(t: string) {
                           @change="all"
                         />
                       </th>
-                      <th>节点 / 客户</th>
+                      <th>节点 / 落地</th>
                       <th>端口</th>
                       <th>状态</th>
                       <th>已用 / 额度</th>
@@ -818,7 +878,7 @@ function stateClass(t: string) {
                       <td><input type="checkbox" v-model="selected" :value="l.id" /></td>
                       <td>
                         <strong>{{ l.name }}</strong
-                        ><small>{{ customer(l.customer) }} {{ l.note }}</small>
+                        ><small>{{ exitName(l.exit_id) }} {{ l.note }}</small>
                       </td>
                       <td class="mono">{{ l.port }}</td>
                       <td>
@@ -829,7 +889,8 @@ function stateClass(t: string) {
                       </td>
                       <td>
                         {{ bytes(l.up + l.down) }} / {{ l.quota ? bytes(l.quota) : '不限'
-                        }}<progress v-if="l.quota" :value="l.up + l.down" :max="l.quota" /><small v-else
+                        }}<progress v-if="l.quota" :value="l.up + l.down" :max="l.quota" /><small
+                          v-else
                           >↑ {{ bytes(l.up) }}　↓ {{ bytes(l.down) }}</small
                         >
                       </td>
@@ -842,11 +903,15 @@ function stateClass(t: string) {
                       </td>
                       <td>
                         <div class="tools">
-                          <button title="复制链接" class="icon" @click="copy(l.link)"><Copy /></button
+                          <button title="复制链接" class="icon" @click="copy(l.link)">
+                            <Copy /></button
                           ><button title="二维码" class="icon" @click="showQr(l.name, l.link)">
                             <QrCode /></button
                           ><button class="text" @click="open('edit', l)">编辑</button
-                          ><button class="text" @click="open('renew', { ids: [l.id], price: l.price })">
+                          ><button
+                            class="text"
+                            @click="open('renew', { ids: [l.id], price: l.price })"
+                          >
                             续费
                           </button>
                         </div>
@@ -861,46 +926,115 @@ function stateClass(t: string) {
             </article>
           </template>
         </template>
-        <article v-if="page === 3 || page === 5">
+        <template v-if="page === 3">
+          <article v-if="!server" class="empty">
+            <Server />请先添加服务器<button @click="go(1)">服务器管理</button>
+          </article>
+          <template v-else>
+            <div class="notice" v-if="server.registered && !server.routing">
+              此服务器尚未启用落地功能。请在节点服务器执行
+              <code>sudo bash /opt/nodeproxy/update.sh</code>，等待重新上线。
+            </div>
+            <article>
+              <h3>
+                {{ server.name }} <small>{{ exits.length }} 个落地</small>
+                <button class="text" @click="go(2)">前往节点管理 <ChevronRight /></button>
+              </h3>
+              <div v-if="exits.length" class="table">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>落地名称</th>
+                      <th v-if="data.admin">地址</th>
+                      <th v-if="data.admin">认证方式</th>
+                      <th>绑定节点</th>
+                      <th v-if="data.admin">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="e in exits" :key="e.id">
+                      <td>
+                        <strong>{{ e.name }}</strong
+                        ><small>SOCKS5</small>
+                      </td>
+                      <td v-if="data.admin" class="mono">
+                        {{ e.host.includes(':') ? '[' + e.host + ']' : e.host }}:{{ e.port }}
+                      </td>
+                      <td v-if="data.admin">{{ e.user ? '用户名和密码' : '免认证' }}</td>
+                      <td>{{ e.count }} 条</td>
+                      <td v-if="data.admin">
+                        <div class="tools">
+                          <button class="text" @click="open('socks', e)">编辑</button>
+                          <button
+                            class="text danger"
+                            :disabled="!!e.count"
+                            :title="e.count ? '请先解除节点绑定' : ''"
+                            @click="act('remove-socks', { id: e.id })"
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="empty" v-else><Route />当前服务器还没有 SOCKS5 落地</div>
+              <div class="pad">
+                <p>
+                  在「批量创建节点」选择落地，或选中已有节点后使用「更换落地」。未绑定的节点使用服务器直连。
+                </p>
+              </div>
+            </article>
+          </template>
+        </template>
+        <article v-if="page === 5">
           <div class="table">
             <table>
               <thead>
                 <tr>
-                  <th>客户</th>
-                  <th>{{ page === 3 ? '联系方式' : '订阅访问次数' }}</th>
+                  <th>订阅名称</th>
+                  <th>订阅访问次数</th>
                   <th>节点数</th>
-                  <th>{{ page === 3 ? '备注' : '最近访问' }}</th>
+                  <th>最近访问</th>
                   <th>操作</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="c in customers">
+                <tr v-for="c in subscriptions" :key="c.id">
                   <td>{{ c.name }}</td>
-                  <td>{{ page === 3 ? c.contact : c.hits }}</td>
+                  <td>{{ c.hits }}</td>
                   <td>{{ c.count }}</td>
-                  <td>{{ page === 3 ? c.note : date(c.last) }}</td>
+                  <td>{{ date(c.last) }}</td>
                   <td>
                     <div class="tools">
-                      <template v-if="page === 3"
-                        ><button class="text" @click="open('customer', c)">编辑</button
-                        ><button class="text danger" @click="act('remove-customer', { id: c.id })">
-                          删除
-                        </button></template
+                      <button @click="copy(c.sub)"><Copy />复制订阅</button
+                      ><button class="text" @click="showQr(c.name, c.sub)">二维码</button
+                      ><button class="text danger" @click="act('rotate-sub', { id: c.id })">
+                        重置
+                      </button>
+                      <button
+                        class="text"
+                        @click="open('subscription', { id: c.id, name: c.name })"
                       >
-                      <template v-else
-                        ><button @click="copy(c.sub)"><Copy />复制订阅</button
-                        ><button class="text" @click="showQr(c.name, c.sub)">二维码</button
-                        ><button class="text danger" @click="act('rotate-sub', { id: c.id })">
-                          重置
-                        </button></template
+                        改名
+                      </button>
+                      <button
+                        v-if="!c.count"
+                        class="text danger"
+                        @click="act('remove-subscription', { id: c.id })"
                       >
+                        删除
+                      </button>
                     </div>
                   </td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <div class="empty" v-if="!customers.length"><Users />暂无客户</div>
+          <div class="empty" v-if="!subscriptions.length">
+            <Rss />创建订阅后，在节点管理中选中节点并选择「加入订阅」
+          </div>
         </article>
         <article v-if="page === 4">
           <div class="table">
@@ -953,7 +1087,6 @@ function stateClass(t: string) {
                   <tr>
                     <th>时间</th>
                     <th>项目</th>
-                    <th>客户</th>
                     <th>收支</th>
                     <th>说明</th>
                   </tr>
@@ -962,7 +1095,6 @@ function stateClass(t: string) {
                   <tr v-for="l in data.ledger">
                     <td>{{ date(l.at) }}</td>
                     <td>{{ l.name }}</td>
-                    <td>{{ customer(l.customer) }}</td>
                     <td>{{ money(l.amount) }}</td>
                     <td>{{ l.note }}</td>
                   </tr>
@@ -1060,16 +1192,25 @@ function stateClass(t: string) {
         </template>
       </main>
     </div>
-    <div class="shade" v-if="modal" @click.self="!busy && close()">
+    <div class="shade" v-if="modal" @click.self="!busy && dismiss()">
       <form class="modal" @submit.prevent="submit">
         <h2>
-          {{ modal === 'server' && form.id ? '编辑服务器' : titles[modal]
-          }}<button type="button" class="icon" :disabled="busy" @click="close"><X /></button>
+          {{
+            modal === 'server' && form.id
+              ? '编辑服务器'
+              : modal === 'socks'
+                ? (form.id ? '编辑' : '添加') + ' SOCKS5 落地'
+                : titles[modal]
+          }}<button type="button" class="icon" :disabled="busy" @click="dismiss()"><X /></button>
         </h2>
         <div class="fields">
           <div
             class="full note"
-            v-if="['create', 'edit', 'ssh', 'renew', 'assign', 'ticket'].includes(modal)"
+            v-if="
+              ['create', 'edit', 'ssh', 'renew', 'assign', 'ticket', 'socks', 'bind-exit'].includes(
+                modal,
+              )
+            "
           >
             <Server />{{ server.name }}　{{ server.host }}
           </div>
@@ -1078,8 +1219,8 @@ function stateClass(t: string) {
               此命令永久有效，可重复使用。迁移时在新服务器执行同一条命令，检查通过后将接管该服务器的全部节点。
             </p>
             <p class="full" v-if="server.connect_domain">
-              确认新机端口可用后，将 {{ server.connect_domain }} 的 DNS 记录指向新 IP，保持灰色云朵（仅
-              DNS）。待缓存更新后再关闭旧机。
+              确认新机端口可用后，将 {{ server.connect_domain }} 的 DNS 记录指向新
+              IP，保持灰色云朵（仅 DNS）。待缓存更新后再关闭旧机。
             </p>
             <p class="full danger" v-else>
               当前使用 IP 连接。迁移到不同 IP 后需要更新二维码。建议发放前先配置固定连接域名。
@@ -1104,7 +1245,9 @@ function stateClass(t: string) {
                 type="number"
                 @input="form.pin = ''" /></label
             ><label>用户名<input required v-model="form.user" /></label>
-            <button type="button" class="full" :disabled="busy" @click="pin">获取 SSH 主机指纹</button>
+            <button type="button" class="full" :disabled="busy" @click="pin">
+              获取 SSH 主机指纹
+            </button>
             <template v-if="form.pin"
               ><code class="full">{{ form.pin }}</code
               ><label class="full line"
@@ -1157,11 +1300,18 @@ function stateClass(t: string) {
                 required
                 v-model.number="form.lo" /></label
             ><label
-              >最大端口<input type="number" :min="form.lo" max="65535" required v-model.number="form.hi"
+              >最大端口<input
+                type="number"
+                :min="form.lo"
+                max="65535"
+                required
+                v-model.number="form.hi"
             /></label>
           </template>
           <template v-if="['create', 'template', 'edit'].includes(modal) && !ports.length">
-            <div class="full note" v-if="modal !== 'template'">VLESS　/　TCP　/　REALITY　·　Vision</div>
+            <div class="full note" v-if="modal !== 'template'">
+              VLESS　/　TCP　/　REALITY　·　Vision
+            </div>
             <label v-if="modal === 'create' && data.templates.length" class="full"
               >快速套用<select @change="applyTemplate(($event.target as HTMLSelectElement).value)">
                 <option value="">自定义</option>
@@ -1195,9 +1345,15 @@ function stateClass(t: string) {
                   :max="server.hi"
                   v-model.number="form.start" /></label
             ></template>
-            <label>REALITY 借用站点<input placeholder="默认 www.apple.com" v-model="form.site" /></label
+            <label
+              >REALITY 借用站点<input placeholder="默认 www.apple.com" v-model="form.site" /></label
             ><label
-              >站点端口<input type="number" required min="1" max="65535" v-model.number="form.site_port"
+              >站点端口<input
+                type="number"
+                required
+                min="1"
+                max="65535"
+                v-model.number="form.site_port"
             /></label>
             <label
               >流量上限（GiB，0 不限）<input
@@ -1237,8 +1393,10 @@ function stateClass(t: string) {
             <div class="full">
               <h3>将创建 {{ ports.length }} 条独立节点</h3>
               <p>借用站点　{{ form.site || 'www.apple.com' }}:{{ form.site_port }}</p>
+              <p>出站方式　{{ exitName(form.exit_id) }}</p>
               <p>
-                跳过 {{ ports.at(-1)! - form.start + 1 - ports.length }} 个已占用端口，确认后立即启用。
+                跳过
+                {{ ports.at(-1)! - form.start + 1 - ports.length }} 个已占用端口，确认后立即启用。
               </p>
               <div class="chips">
                 <span v-for="p in ports">{{ p }}</span>
@@ -1246,7 +1404,8 @@ function stateClass(t: string) {
             </div>
           </template>
           <template v-if="modal === 'renew'">
-            <label>续费天数<input required type="number" min="1" v-model.number="form.days" /></label
+            <label
+              >续费天数<input required type="number" min="1" v-model.number="form.days" /></label
             ><label
               >每条实收（元）<input
                 type="number"
@@ -1266,10 +1425,66 @@ function stateClass(t: string) {
               条，永久节点将从今天开始计时。续费会启用节点，已耗尽的流量需另行重置。</small
             ></template
           >
-          <template v-if="modal === 'customer'"
-            ><label>客户名称<input required v-model="form.name" /></label
-            ><label>联系方式<input v-model="form.contact" /></label
-          ></template>
+          <label v-if="modal === 'subscription'" class="full"
+            >订阅名称<input required v-model.trim="form.name"
+          /></label>
+          <template v-if="modal === 'socks'">
+            <label class="full"
+              >落地名称<input required v-model.trim="form.name" placeholder="例如 东京出口 01"
+            /></label>
+            <label
+              >SOCKS5 地址<input required v-model.trim="form.host" placeholder="公网 IP 或域名"
+            /></label>
+            <label
+              >端口<input type="number" min="1" max="65535" required v-model.number="form.port"
+            /></label>
+            <label
+              >用户名（可选）<input
+                v-model="form.user"
+                autocomplete="off"
+                placeholder="免认证时留空"
+            /></label>
+            <label
+              >密码<input
+                type="password"
+                autocomplete="new-password"
+                v-model="form.password"
+                :required="!!form.user && !form.id"
+                :placeholder="form.id && form.user ? '留空保留原密码' : '免认证时留空'"
+            /></label>
+            <small class="full"
+              >请使用可信落地。SOCKS5 用户名密码认证本身不加密。{{
+                form.id
+                  ? '更改地址、端口或用户名后需重新输入密码。清空用户名与密码可改为免认证。'
+                  : ''
+              }}</small
+            >
+            <div v-if="form.id && form.count" class="full note">
+              保存将同步更新绑定此落地的 {{ form.count }} 条节点，分享链接保持不变。
+            </div>
+          </template>
+          <template v-if="['create', 'edit', 'bind-exit'].includes(modal) && !ports.length">
+            <div class="full tools">
+              <label class="fill"
+                >SOCKS5 落地<select v-model="form.exit_id">
+                  <option v-if="modal === 'bind-exit'" disabled value="__choose">
+                    请选择出站方式
+                  </option>
+                  <option value="">服务器直连（不绑定）</option>
+                  <option v-for="e in exits" :key="e.id" :value="e.id">{{ e.name }}</option>
+                </select></label
+              >
+              <button v-if="data.admin" type="button" @click="addExit"><Plus />添加落地</button>
+            </div>
+            <small v-if="modal === 'bind-exit'" class="full"
+              >将更改选中的 {{ form.ids.length }} 条节点，原链接和二维码保持不变。</small
+            >
+            <small class="full" v-if="form.exit_id && form.exit_id !== '__choose'">{{
+              server.routing
+                ? '落地不可用时不会自动切换为直连。'
+                : '请在节点服务器运行 sudo bash /opt/nodeproxy/update.sh，升级后再绑定。'
+            }}</small>
+          </template>
           <template v-if="modal === 'ledger'"
             ><label>项目名称<input required v-model="form.name" /></label
             ><label
@@ -1279,16 +1494,15 @@ function stateClass(t: string) {
                 step="0.01"
                 v-model.number="form.yuan" /></label
           ></template>
-          <label
-            v-if="['ledger', 'create', 'edit', 'assign'].includes(modal) && !ports.length"
-            class="full"
-            >关联客户<select v-model="form.customer">
-              <option value="">未分配</option>
-              <option v-for="c in customers" :value="c.id">{{ c.name }}</option>
+          <label v-if="modal === 'assign'" class="full"
+            >订阅分组<select v-model="form.customer" required>
+              <option disabled value="">请选择订阅</option>
+              <option value="__remove">从订阅移除</option>
+              <option v-for="c in subscriptions" :value="c.id">{{ c.name }}</option>
             </select></label
           >
           <label
-            v-if="['ledger', 'customer', 'server', 'create', 'edit'].includes(modal) && !ports.length"
+            v-if="['ledger', 'server', 'create', 'edit'].includes(modal) && !ports.length"
             class="full"
             >备注<input v-model="form.note" placeholder="选填"
           /></label>
@@ -1328,10 +1542,17 @@ function stateClass(t: string) {
           <div class="full danger" v-if="error">{{ error }}</div>
         </div>
         <footer v-if="!['qr', 'job', 'ticket'].includes(modal)">
-          <button type="button" :disabled="busy" @click="ports.length ? (ports = []) : close()">
+          <button type="button" :disabled="busy" @click="ports.length ? (ports = []) : dismiss()">
             {{ ports.length ? '上一步' : '取消' }}
           </button>
-          <button class="primary" :disabled="busy || (modal === 'ssh' && (!form.pin || !form.accept))">
+          <button
+            class="primary"
+            :disabled="
+              busy ||
+              form.exit_id === '__choose' ||
+              (modal === 'ssh' && (!form.pin || !form.accept))
+            "
+          >
             {{
               busy
                 ? '处理中…'

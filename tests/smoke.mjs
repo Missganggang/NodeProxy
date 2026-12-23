@@ -14,7 +14,9 @@ const xray = resolve(process.env.XRAY_BIN)
 const cfg = JSON.parse(readFileSync('deploy/xray.json'))
 cfg.api.listen = '127.0.0.1:17609'
 // Only in this loopback test, permit the local echo endpoint.
-cfg.outbounds[0].settings.firewall.unshift({ action: 'allow', ip: ['127.0.0.1'], port: 17611 })
+cfg.outbounds
+  .find((o) => o.tag === 'direct')
+  .settings.firewall.unshift({ action: 'allow', ip: ['127.0.0.1'], port: 17611 })
 writeFileSync(join(dir, 'config.json'), JSON.stringify(cfg))
 const children = []
 function run(file, args, env = {}) {
@@ -28,6 +30,56 @@ function run(file, args, env = {}) {
   return proc
 }
 const secret = () => randomBytes(32).toString('hex')
+const socksPassword = secret()
+let rejected = 0
+// A loopback-only SOCKS5 endpoint returns a distinct response so a direct
+// connection to the echo server cannot accidentally make the test pass.
+const socks = createServer((socket) => {
+  let data = Buffer.alloc(0)
+  let stage = 0
+  let anonymous = false
+  socket.on('error', () => {})
+  socket.on('data', (chunk) => {
+    data = Buffer.concat([data, chunk])
+    if (stage === 0 && data.length >= 3) {
+      anonymous = data[2] === 0
+      assert.deepEqual([...data.subarray(0, 3)], [5, 1, anonymous ? 0 : 2])
+      data = data.subarray(3)
+      socket.write(Buffer.from([5, anonymous ? 0 : 2]))
+      stage = anonymous ? 2 : 1
+    }
+    if (stage === 1 && data.length >= 3 + data[1]) {
+      const offset = 3 + data[1]
+      const end = offset + data[offset - 1]
+      if (data.length < end) return
+      if (
+        data.subarray(2, offset - 1).toString() !== 'local' ||
+        data.subarray(offset, end).toString() !== socksPassword
+      ) {
+        rejected++
+        socket.end(Buffer.from([1, 1]))
+        return
+      }
+      data = data.subarray(end)
+      socket.write(Buffer.from([1, 0]))
+      stage++
+    }
+    if (stage === 2 && data.length >= 10) {
+      assert.deepEqual([...data.subarray(0, 8)], [5, 1, 0, 1, 127, 0, 0, 1])
+      assert.equal(data.readUInt16BE(8), 17611)
+      data = data.subarray(10)
+      socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]))
+      stage++
+    }
+    if (stage === 3 && data.length) {
+      stage++
+      socket.end(
+        'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9\r\n\r\n' +
+          (anonymous ? 'via-guest' : 'via-socks'),
+      )
+    }
+  })
+})
 const env = {
   NP_URL: url,
   NP_BIND: '127.0.0.1:18609',
@@ -90,7 +142,13 @@ try {
   const action = (op, data = {}) => api('action', { op, server, rid: randomUUID(), ...data })
   if (!server)
     server = (
-      await action('server', { host: '127.0.0.1', name: '香港 01', group: '亚洲', lo: 20000, hi: 29999 })
+      await action('server', {
+        host: '127.0.0.1',
+        name: '香港 01',
+        group: '亚洲',
+        lo: 20000,
+        hi: 29999,
+      })
     ).id
   const machine = (await state()).servers.find((s) => s.id === server)
   const selected = async () => (await state()).servers.find((s) => s.id === server)
@@ -116,7 +174,8 @@ try {
   console.log('AGENT REGISTERED')
   const other =
     (await state()).servers.find((s) => s.id !== server)?.id ||
-    (await action('server', { server: '', host: '127.0.0.2', name: '备用', lo: 20000, hi: 29999 })).id
+    (await action('server', { server: '', host: '127.0.0.2', name: '备用', lo: 20000, hi: 29999 }))
+      .id
   const otherState = () => api('state?server=' + other)
   const otherMeta = join(dir, 'secondary.json')
   if (!(await otherState()).servers.find((s) => s.id === other).registered) {
@@ -137,10 +196,24 @@ try {
   })
   await until(async () => (await state()).servers.every((s) => s.online && !s.pending))
   let lines = (await state()).lines
+  await new Promise((res, rej) => socks.on('error', rej).listen(0, '127.0.0.1', res))
+  const profile = {
+    name: '出口 A',
+    host: '127.0.0.1',
+    port: socks.address().port,
+    user: 'local',
+    password: socksPassword,
+  }
+  await assert.rejects(action('socks', { ...profile, password: '' }))
+  await assert.rejects(action('socks', { ...profile, host: '10.1.2.3' }))
+  const { id: exit_id } = await action('socks', profile)
+  assert(!JSON.stringify(await state()).includes(socksPassword))
+  assert.equal((await otherState()).exits.length, 0)
   if (lines.length === 0) {
     await new Promise((res, rej) => blocker.on('error', rej).listen(20001, '127.0.0.1', res))
     const params = {
       name: '香港',
+      exit_id,
       count: 100,
       start: 20000,
       site: '',
@@ -161,11 +234,15 @@ try {
   }
   console.log('STATUS', lines.length, lines[0]?.status, lines[0]?.error)
   assert.equal(lines.length, 100)
+  assert(lines.every((l) => l.exit_id === exit_id))
+  await assert.rejects(action('remove-socks', { id: exit_id }))
   assert.equal(new Set(lines.map((l) => l.link.split('@')[0])).size, 100)
   const ids = [lines[0].id]
   const active = async () => {
     let r = await state()
-    return r.lines.every((l) => l.status === '正常') && !r.servers.find((s) => s.id === server).pending
+    return (
+      r.lines.every((l) => l.status === '正常') && !r.servers.find((s) => s.id === server).pending
+    )
   }
   await action('enable', { ids })
   await until(active)
@@ -213,22 +290,44 @@ try {
   writeFileSync(join(dir, 'client.json'), JSON.stringify(client))
   const proxy = run(xray, ['run', '-c', 'client.json'])
   await wait(1100)
-  const result = await new Promise((res, rej) => {
-    let output = ''
-    const c = connect(17610, '127.0.0.1', () =>
-      c.write(
-        'GET http://127.0.0.1:17611/ HTTP/1.1\r\nHost: 127.0.0.1:17611\r\nConnection: close\r\n\r\n',
-      ),
-    )
-    c.setTimeout(15000, () => c.destroy(Error('request timed out')))
-    c.on('data', (b) => {
-      output += b.toString()
-      if (output.includes('verified')) c.end()
+  const requestThroughClient = () =>
+    new Promise((res, rej) => {
+      let output = ''
+      const c = connect(17610, '127.0.0.1', () =>
+        c.write(
+          'GET http://127.0.0.1:17611/ HTTP/1.1\r\nHost: 127.0.0.1:17611\r\nConnection: close\r\n\r\n',
+        ),
+      )
+      c.setTimeout(15000, () => c.destroy(Error('request timed out')))
+      c.on('data', (b) => {
+        output += b.toString()
+        if (output.includes('verified') || output.includes('via-socks')) c.end()
+      })
+        .on('error', rej)
+        .on('close', () => res(output))
     })
-      .on('error', rej)
-      .on('close', () => res(output))
-  })
-  assert.match(result, /verified/)
+  assert.match(await requestThroughClient(), /via-socks/)
+  await action('socks', { ...profile, id: exit_id, password: secret() })
+  await until(active)
+  assert.doesNotMatch(await requestThroughClient().catch(() => ''), /verified|via-socks/)
+  assert(rejected > 0)
+  await action('socks', { ...profile, id: exit_id })
+  await until(active)
+  assert.match(await requestThroughClient(), /via-socks/)
+  await assert.rejects(action('socks', { ...profile, id: exit_id, port: 12345, password: '' }))
+  const guest = await action('socks', { ...profile, name: '免认证出口', user: '', password: '' })
+  await action('edit', { ...lines[0], exit_id: guest.id })
+  await until(active)
+  assert.match(await requestThroughClient(), /via-guest/)
+  await assert.rejects(action('bind-exit', { ids, exit_id: randomUUID() }))
+  await action('bind-exit', { ids: [lines[0].id, lines[1].id], exit_id: '' })
+  await until(active)
+  await action('remove-socks', { id: guest.id })
+  assert.match(await requestThroughClient(), /verified/)
+  assert.equal((await state()).lines[0].link, lines[0].link)
+  assert.equal((await state()).lines[2].exit_id, exit_id)
+  lines = (await state()).lines
+  console.log('SOCKS5 AUTH, NO DIRECT FALLBACK, LIVE REBIND AND LINK STABILITY OK')
   proxy.kill()
   await until(async () => {
     let l = (await state()).lines[0]
@@ -247,9 +346,11 @@ try {
   assert.equal((await state()).lines.length, 100)
   assert.equal((await otherState()).lines.length, 0)
   console.log('LIMITS, EXPIRY, RENEWAL AND SERVER ISOLATION OK')
-  await action('customer', { name: '验证客户' })
+  await action('subscription', { name: '验证订阅' })
   let customer = (await state()).customers[0]
   await action('assign', { ids, customer: customer.id })
+  await until(active)
+  await action('edit', { ...first, expires: 0, quota: 0, customer: '' })
   await until(active)
   const sub = async (u) => Buffer.from(await (await fetch(u)).text(), 'base64').toString()
   assert.equal(await sub(customer.sub), lines[0].link)
@@ -261,6 +362,8 @@ try {
   await action('account', { name: employee, password: pass })
   await api('login', { user: employee, password: pass })
   assert.equal((await state()).admin, false)
+  await assert.rejects(action('socks', profile))
+  assert(!('user' in (await state()).exits[0]))
   await assert.rejects(action('delete', { ids }))
   await assert.rejects(action('ticket', { server: other }))
   await assert.rejects(action('ticket'))
@@ -361,6 +464,7 @@ try {
   await wait(4700)
   const moved = await state()
   assert.equal((await selected()).host, newIp)
+  assert.equal(moved.lines[2].exit_id, exit_id)
   assert.deepEqual(
     moved.lines.map((l) => l.link),
     before.lines.map((l) => l.link),
@@ -378,10 +482,13 @@ try {
   replace()
   await until(active)
   assert.equal(await sub(subUrl), domainLink)
-  console.log('REUSABLE INSTALL, 100 UNCHANGED LINKS, USAGE, SUBSCRIPTION, ROTATION AND RECONNECT OK')
+  console.log(
+    'REUSABLE INSTALL, 100 UNCHANGED LINKS, USAGE, SUBSCRIPTION, ROTATION AND RECONNECT OK',
+  )
   if (process.env.HOLD_TEST) await wait(+process.env.HOLD_TEST)
 } finally {
   blocker.close()
   echo.close()
+  socks.close()
   for (const proc of children) proc.kill()
 }

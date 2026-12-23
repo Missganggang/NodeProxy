@@ -71,7 +71,7 @@ async fn prepare(socket: &mut WebSocket, s: &Server) -> Result<Report> {
     config.handoff = nonce.clone();
     socket
         .send(Message::Text(
-            serde_json::to_string(&Down::Sync(config))?.into(),
+            serde_json::to_string(&Down::sync(config))?.into(),
         ))
         .await?;
     loop {
@@ -193,7 +193,7 @@ pub async fn connected(app: App, mut socket: WebSocket) -> Result<()> {
         } else {
             ensure!(s.key == device, "身份无效")
         }
-        tx.try_send(Down::Sync(s.config()))
+        tx.try_send(Down::sync(s.config()))
             .map_err(|_| anyhow!("队列繁忙"))?;
         app.peers
             .lock()
@@ -272,7 +272,7 @@ async fn heartbeat(app: &App, node: &str, generation: &str, r: Report) -> Result
         return Ok(None);
     }
     if r.rev != s.rev && r.error.is_empty() {
-        return Ok(Some(Down::Sync(s.config())));
+        return Ok(Some(Down::sync(s.config())));
     }
     let ports: Vec<_> = s
         .lines
@@ -448,7 +448,7 @@ pub async fn install(app: App, s: Server, cred: Credentials, code: String) {
                 ChannelMsg::Data { data } => {
                     for (marker, msg) in [
                         ("NP_CHECK", "正在检查系统"),
-                        ("NP_FETCH", "正在校验安装包"),
+                        ("NP_FETCH", "正在下载并校验安装包"),
                         ("NP_START", "正在启动服务"),
                     ] {
                         if String::from_utf8_lossy(&data).contains(marker) {
@@ -463,6 +463,7 @@ pub async fn install(app: App, s: Server, cred: Credentials, code: String) {
             Some(0) => Ok("已安装，等待注册"),
             Some(20) => bail!("已有 Xray 或 3x-ui，已跳过"),
             Some(21) => bail!("系统或架构不支持"),
+            Some(23) => bail!("节点包下载失败，请检查节点到主控的网络"),
             _ => bail!("安装失败，检查权限、网络或安装包"),
         }
     };

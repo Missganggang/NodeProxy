@@ -46,9 +46,44 @@ async fn probe(p: &Probe) -> Result<Vec<u16>> {
     let listen = core::local_bind().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
     allocate(p, |port| TcpListener::bind((listen, port)).is_ok())
 }
+// Old agents understand only the tuple format. They must never interpret
+// saved SOCKS5 bindings as direct connections after a binary rollback.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Cache<C, R> {
+    Direct(C, R),
+    Routed { config: C, report: R },
+}
+fn cache<'a>(c: &'a Config, r: &'a Report) -> Cache<&'a Config, &'a Report> {
+    if c.lines.iter().any(|l| !l.exit_id.is_empty()) {
+        Cache::Routed {
+            config: c,
+            report: r,
+        }
+    } else {
+        Cache::Direct(c, r)
+    }
+}
+#[test]
+fn old_cache_format_cannot_downgrade_routed_nodes() {
+    let mut c = Config::default();
+    let r = Report::default();
+    c.lines.push(Line::new(12345));
+    let key = [7; 32];
+    let direct = seal(&key, &cache(&c, &r)).unwrap();
+    assert!(open::<(Config, Report)>(&key, &direct).is_ok());
+    c.lines[0].exit_id = id();
+    let routed = seal(&key, &cache(&c, &r)).unwrap();
+    assert!(open::<(Config, Report)>(&key, &routed).is_err());
+    assert!(matches!(
+        open::<Cache<Config, Report>>(&key, &routed),
+        Ok(Cache::Routed { .. })
+    ));
+    assert!(matches!(Down::sync(c), Down::Routed(_)));
+}
 async fn save(db: &SqlitePool, key: &[u8; 32], c: &Config, r: &Report) -> Result<()> {
     sqlx::query("INSERT OR REPLACE INTO local_state(id,body) VALUES(1,?)")
-        .bind(seal(key, &(c, r))?)
+        .bind(seal(key, &cache(c, r))?)
         .execute(db)
         .await?;
     Ok(())
@@ -178,7 +213,7 @@ async fn session(
                 last = tokio::time::Instant::now();
                 match msg {
                     Message::Text(t) => match serde_json::from_str::<Down>(&t)? {
-                        Down::Sync(c) => changes.send(c).await?,
+                        Down::Sync(c) | Down::Routed(c) => changes.send(c).await?,
                         Down::Check(p) => {
                             let reply = tx.clone();
                             tokio::spawn(async move {
@@ -236,7 +271,19 @@ async fn main() -> Result<()> {
     let buf: Option<Vec<u8>> = sqlx::query_scalar("SELECT body FROM local_state WHERE id=1")
         .fetch_optional(&db)
         .await?;
-    let (c, r): (Config, Report) = buf.map(|b| open(&key, &b)).transpose()?.unwrap_or_default();
+    let (c, r) = match buf
+        .map(|b| open::<Cache<Config, Report>>(&key, &b))
+        .transpose()?
+    {
+        Some(
+            Cache::Direct(c, r)
+            | Cache::Routed {
+                config: c,
+                report: r,
+            },
+        ) => (c, r),
+        None => (Config::default(), Report::default()),
+    };
     let (changes, rx) = mpsc::channel(4);
     let (output, reports) = watch::channel(r.clone());
     let mut job = tokio::spawn(worker(db, key, c, r, rx, output));

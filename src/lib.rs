@@ -97,6 +97,17 @@ pub fn normalize_site(name: &str) -> Result<String> {
     Ok(s)
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Socks5 {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    // Random identifier for this revision, never derived from credentials.
+    pub revision: String,
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Line {
@@ -114,6 +125,7 @@ pub struct Line {
     pub monthly: bool,
     pub reset: u64,
     pub customer: String,
+    pub exit_id: String,
     pub note: String,
     pub price: i64,
     pub created: i64,
@@ -156,13 +168,14 @@ impl Line {
     }
     pub fn tag(&self) -> String {
         let ident = hash(&format!(
-            "{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}",
             self.uuid,
             self.port,
             self.site,
             self.site_port,
             hex::encode(self.private),
-            self.sid
+            self.sid,
+            self.exit_id
         ));
         format!("np-{}-{}", self.id, &ident[..12])
     }
@@ -215,6 +228,7 @@ impl Usage {
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Report {
+    pub routing: bool,
     pub rev: u64,
     pub handoff: String,
     pub usage: BTreeMap<String, Usage>,
@@ -229,6 +243,8 @@ pub struct Report {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Config {
+    #[serde(default)]
+    pub exits: BTreeMap<String, Socks5>,
     pub rev: u64,
     #[serde(default)]
     pub handoff: String,
@@ -248,7 +264,19 @@ pub struct Probe {
 #[derive(Serialize, Deserialize)]
 pub enum Down {
     Sync(Config),
+    Routed(Config),
     Check(Probe),
+}
+impl Down {
+    // Older agents must reject a routed configuration instead of ignoring
+    // its extra fields and forwarding the corresponding traffic directly.
+    pub fn sync(config: Config) -> Self {
+        if config.lines.iter().any(|l| !l.exit_id.is_empty()) {
+            Self::Routed(config)
+        } else {
+            Self::Sync(config)
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 pub enum Up {

@@ -23,7 +23,10 @@ apply_package(){
 if [[ ${1:-} == rollback ]]; then apply_package "$archive"; exit; fi
 (
  cd "$dir"
- for name in nodeproxy.tar.gz nodeproxy.sha256; do curl -fsSL --retry 3 "$base/packages/$arch/$name" -o "$name"; done
+ echo "正在从主控下载 $arch 节点更新包"
+ curl -fSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 1800 --speed-limit 512 --speed-time 45 --retry 2 \
+   "$base/packages/$arch/nodeproxy.tar.gz" -o nodeproxy.tar.gz
+ curl -fsSL --connect-timeout 15 --max-time 45 --retry 2 "$base/packages/$arch/nodeproxy.sha256" -o nodeproxy.sha256
  sha256sum -c --strict nodeproxy.sha256
 )
 tar czf "$archive" agent xray xray.json update.sh nodeproxy-*.service

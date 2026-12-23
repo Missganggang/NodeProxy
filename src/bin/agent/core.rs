@@ -4,6 +4,7 @@ use prost::Name;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tonic::transport::Endpoint;
+mod routes;
 #[allow(clippy::all, dead_code)]
 mod proto {
     include!(concat!(env!("OUT_DIR"), "/xray.rs"));
@@ -103,13 +104,14 @@ fn inbound(l: &Line) -> Result<AddInboundRequest> {
 }
 
 pub async fn reconcile(c: &nodeproxy::Config, r: &mut Report, api: &str) -> Result<()> {
+    r.routing = false;
     let conn = Endpoint::from_shared(format!("http://127.0.0.1:{api}"))?
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
         .connect()
         .await?;
     let mut handler = HandlerServiceClient::new(conn.clone());
-    let mut stats = StatsServiceClient::new(conn);
+    let mut stats = StatsServiceClient::new(conn.clone());
     let running: HashSet<_> = handler
         .list_inbounds(ListInboundsRequest { is_only_tags: true })
         .await?
@@ -183,6 +185,7 @@ pub async fn reconcile(c: &nodeproxy::Config, r: &mut Report, api: &str) -> Resu
             .remove_inbound(RemoveInboundRequest { tag: tag.clone() })
             .await?;
     }
+    routes::sync(c, r, &mut wanted, &mut handler, conn).await?;
     for l in &c.lines {
         let tag = l.tag();
         if wanted.contains(&tag)
