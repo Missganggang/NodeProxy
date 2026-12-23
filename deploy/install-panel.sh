@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NodeProxy v0.1.2 · panel host only
+# NodeProxy v0.1.3 · panel host only
 set -Eeuo pipefail
 
 fail() { printf 'NodeProxy 安装停止，%s\n' "$*" >&2; exit 1; }
@@ -65,9 +65,9 @@ main() {
   [[ $EUID -eq 0 ]] || fail '请使用 root，或把命令末尾的 bash 改成 sudo bash。'
   [[ $# -le 1 ]] || fail '只需输入一个面板域名。'
   umask 022
-  local dest=/opt/nodeproxy-panel version=0.1.2
+  local dest=/opt/nodeproxy-panel version=0.1.3
   file=NodeProxy-$version-linux.tar.gz
-  local digest=f09eed786d2ccc20a931b21ae8bf2d7787eb5a926eb446461e4f735f0b181559
+  local digest=a13bdba2ad2a6b35eb216c5922855b758d65d79be0ff775462092254552488ae
   local base=https://github.com/Missganggang/NodeProxy/releases/download/v$version
   local domain=${1:-} stored='' arch first=1 upgrading=0
   [[ -f /etc/os-release ]] || fail '无法识别系统。'
@@ -89,7 +89,7 @@ main() {
     installed=$(cat "$dest/.nodeproxy-release")
     case "$installed" in
       "$version") ;;
-      0.1.0|0.1.1)
+      0.1.0|0.1.1|0.1.2)
         [[ -f $dest/.env ]] || fail '找不到上一版 .env，请先找回原始配置和密钥。'
         upgrading=1
         ;;

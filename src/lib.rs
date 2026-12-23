@@ -99,6 +99,8 @@ pub fn normalize_site(name: &str) -> Result<String> {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Socks5 {
+    #[serde(default)]
+    pub order: u64,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -228,6 +230,7 @@ impl Usage {
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Report {
+    pub exit_checks: bool,
     pub routing: bool,
     pub rev: u64,
     pub handoff: String,
@@ -263,6 +266,10 @@ pub struct Probe {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Down {
+    CheckExits {
+        request: String,
+        exits: BTreeMap<String, Socks5>,
+    },
     Sync(Config),
     Routed(Config),
     Check(Probe),
@@ -280,11 +287,28 @@ impl Down {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Up {
+    ExitResults {
+        request: String,
+        results: Vec<ExitResult>,
+    },
     Heartbeat(Report),
     Checked {
         request: String,
         result: Result<Vec<u16>, String>,
     },
+}
+#[derive(Serialize, Deserialize)]
+pub struct ExitResult {
+    pub id: String,
+    pub status: ExitStatus,
+    pub ms: u32,
+}
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitStatus {
+    Passed,
+    Failed,
+    Timeout,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Hello {

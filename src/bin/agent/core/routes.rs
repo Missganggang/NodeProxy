@@ -29,7 +29,7 @@ use xray::{
     proxy::socks,
 };
 
-async fn outbound(e: &Socks5, tag: &str) -> Result<AddOutboundRequest> {
+pub(crate) async fn exit_address(e: &Socks5) -> Result<IpAddr> {
     // Resolve on the node. Pin the validated IP to avoid a second DNS lookup.
     let mut ips = tokio::time::timeout(
         Duration::from_secs(4),
@@ -43,7 +43,11 @@ async fn outbound(e: &Socks5, tag: &str) -> Result<AddOutboundRequest> {
         allowed(ip) && ips.all(allowed),
         "SOCKS5 地址必须解析到公网 IP"
     );
-    let address = match ip {
+    Ok(ip)
+}
+
+async fn outbound(e: &Socks5, tag: &str) -> Result<AddOutboundRequest> {
+    let address = match exit_address(e).await? {
         IpAddr::V4(v) => v.octets().to_vec(),
         IpAddr::V6(v) => v.octets().to_vec(),
     };

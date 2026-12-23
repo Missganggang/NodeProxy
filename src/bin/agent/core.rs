@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tonic::transport::Endpoint;
 mod routes;
+pub(crate) use routes::exit_address;
 #[allow(clippy::all, dead_code)]
 mod proto {
     include!(concat!(env!("OUT_DIR"), "/xray.rs"));

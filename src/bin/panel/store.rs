@@ -26,6 +26,9 @@ pub struct Server {
     pub rev: u64,
     pub lines: Vec<Line>,
     pub exits: BTreeMap<String, Socks5>,
+    pub exit_health: BTreeMap<String, exits::Health>,
+    #[serde(skip)]
+    pub exit_run: Option<exits::Run>,
     pub jobs: Vec<Job>,
     pub report: Report,
     pub seen: i64,
@@ -56,10 +59,11 @@ impl Server {
         }
     }
     pub fn exit_views(&self, admin: bool) -> Vec<Value> {
-        self.exits
-            .iter()
+        self.ordered_exits()
+            .into_iter()
             .map(|(id, exit)| {
                 let mut item = json!({"id":id,"name":exit.name,
+                "checking":self.checking(id), "health":self.exit_health.get(id),
                 "count":self.lines.iter().filter(|l| l.exit_id==*id).count()});
                 if admin {
                     item["host"] = json!(exit.host);
@@ -137,7 +141,7 @@ impl Server {
         json!({"id":self.id,"name":self.name,"host":self.host,"connect_domain":self.connect_domain,"group":self.group,"note":self.note,"lo":self.lo,"hi":self.hi,
  "online":online,"seen":self.seen,"registered":!self.key.is_empty(),"install":self.install,"count":self.lines.len(),
  "users":users,"used":used,"cpu":self.report.cpu,"disk":self.report.disk,"ram":self.report.memory,"error":self.report.error,
- "version":self.report.version,"routing":self.report.routing,"xray":self.report.xray,"firewall":self.report.firewall,"uptime":self.report.uptime,
+ "version":self.report.version,"routing":self.report.routing,"exit_checks":self.report.exit_checks,"xray":self.report.xray,"firewall":self.report.firewall,"uptime":self.report.uptime,
  "alerts":alerts,"trend":self.trend,"pending":self.rev!=self.report.rev})
     }
     pub fn views(&self) -> Vec<Value> {

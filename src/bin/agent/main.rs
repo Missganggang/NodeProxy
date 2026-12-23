@@ -1,4 +1,5 @@
 mod core;
+mod health;
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use nodeproxy::*;
@@ -131,6 +132,7 @@ async fn worker(
         .parse::<u16>()?
         .to_string();
     r.version = VERSION.into();
+    r.exit_checks = true;
     r.firewall = inspect_firewall();
     r.xray = std::process::Command::new(env::var("XRAY_BIN").unwrap_or("xray".into()))
         .arg("version")
@@ -214,6 +216,9 @@ async fn session(
                 match msg {
                     Message::Text(t) => match serde_json::from_str::<Down>(&t)? {
                         Down::Sync(c) | Down::Routed(c) => changes.send(c).await?,
+                        Down::CheckExits {request,exits} => {
+                            tokio::spawn(health::run(url.to_owned(),request,exits,tx.clone()));
+                        }
                         Down::Check(p) => {
                             let reply = tx.clone();
                             tokio::spawn(async move {

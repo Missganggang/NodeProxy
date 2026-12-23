@@ -1,5 +1,6 @@
 // Run only against an isolated test database and a local Xray binary.
 import assert from 'node:assert/strict'
+import { testExits } from './egress.mjs'
 import { spawn } from 'node:child_process'
 import { randomUUID, randomBytes } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -363,6 +364,8 @@ try {
   await api('login', { user: employee, password: pass })
   assert.equal((await state()).admin, false)
   await assert.rejects(action('socks', profile))
+  await assert.rejects(action('import-socks', { entries: '127.0.0.1:10001::' }))
+  await assert.rejects(action('check-exits', { ids: [exit_id] }))
   assert(!('user' in (await state()).exits[0]))
   await assert.rejects(action('delete', { ids }))
   await assert.rejects(action('ticket', { server: other }))
@@ -372,6 +375,7 @@ try {
   await login()
   await action('remove-account', { name: employee })
   console.log('STAFF PERMISSIONS OK')
+  await testExits({ action, server: other, state: otherState, until, url, xray, apiPort: 17612 })
   const backup = await action('backup')
   assert(backup.file.endsWith('.np'))
   const checkPort = () =>

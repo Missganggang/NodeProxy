@@ -165,6 +165,8 @@ pub async fn connected(app: App, mut socket: WebSocket) -> Result<()> {
                 s.pin.clear();
             }
             s.checks.clear();
+            s.exit_run = None;
+            s.exit_health.clear();
             s.install = format!("已{event}");
             report.handoff.clear();
             s.update(report);
@@ -195,6 +197,9 @@ pub async fn connected(app: App, mut socket: WebSocket) -> Result<()> {
         }
         tx.try_send(Down::sync(s.config()))
             .map_err(|_| anyhow!("队列繁忙"))?;
+        if let Some(current) = d.servers.get_mut(&node) {
+            current.exit_run = None;
+        }
         app.peers
             .lock()
             .await
@@ -207,6 +212,7 @@ pub async fn connected(app: App, mut socket: WebSocket) -> Result<()> {
         peers.remove(&node);
         if let Some(s) = d.servers.get_mut(&node) {
             s.seen = s.seen.min(now() - 36);
+            s.exit_run = None;
         }
     }
     result
@@ -237,6 +243,10 @@ async fn exchange(
                     continue
                 };
                 match serde_json::from_str::<Up>(&text)? {
+                    Up::ExitResults {request, results} => {
+                        exits::record(app,node,generation,&request,results).await?;
+                        continue
+                    }
                     Up::Checked { request, result } => {
                         let mut map = app.waiting.lock().await;
                         if map.get(&request).is_some_and(|v| v.0 == node) {

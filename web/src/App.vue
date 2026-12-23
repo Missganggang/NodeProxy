@@ -78,6 +78,8 @@ const titles: any = {
   assign: '加入订阅',
   subscription: '订阅分组',
   socks: 'SOCKS5 落地',
+  'import-socks': '批量导入 SOCKS5 落地',
+  'check-exits': '批量检测落地',
   'bind-exit': '更换落地',
   'remove-socks': '删除落地',
   template: '配置模板',
@@ -126,6 +128,73 @@ const servers = computed<any[]>(() => data.value?.servers || [])
 const server = computed<any>(() => servers.value.find((s) => s.id === sid.value))
 const lines = computed<any[]>(() => data.value?.lines || [])
 const exits = computed<any[]>(() => data.value?.exits || [])
+const exitPicked = ref<string[]>([])
+const exitFilter = ref('')
+const allocation = ref<{ ids: string[]; names: string[]; digest: string }>()
+const healthLabels: Record<string, string> = {
+  passed: '可用',
+  failed: '未通过',
+  timeout: '超时',
+  unknown: '未检测',
+  checking: '检测中',
+}
+function health(e: any) {
+  return e.checking ? 'checking' : e.health?.status || 'unknown'
+}
+const testing = computed(() => exits.value.filter((e) => e.checking).length)
+const exitRows = computed(() =>
+  exits.value.filter(
+    (e) =>
+      !exitFilter.value ||
+      (exitFilter.value === 'free' ? !e.count : health(e) === exitFilter.value),
+  ),
+)
+const selectedExits = computed(() => exits.value.filter((e) => exitPicked.value.includes(e.id)))
+const available = (e: any, passedOnly = false) =>
+  !e.count && (health(e) === 'passed' || (!passedOnly && health(e) === 'unknown'))
+const availablePicked = computed(() => selectedExits.value.filter((e) => available(e)))
+const availableCount = computed(
+  () =>
+    exits.value.filter(
+      (e) =>
+        (!form.value.exit_pool?.length || form.value.exit_pool.includes(e.id)) &&
+        available(e, form.value.passed_only),
+    ).length,
+)
+const importedCount = computed(
+  () => (form.value.entries || '').split('\n').filter((row: string) => row.trim()).length,
+)
+watch([sid, exitFilter], () => {
+  exitPicked.value = []
+})
+function createFromExits() {
+  const pool = availablePicked.value.map((e) => e.id)
+  go(2)
+  open('create', { exit_id: '__unique', exit_pool: pool, count: Math.min(pool.length, 100) })
+}
+async function checkExits(ids: string[]) {
+  await guard(async () => {
+    const r = await api('check-exits', { ids })
+    await load()
+    toast.success('已提交 ' + r.count + ' 个落地，检测结果将自动更新')
+  })
+}
+async function readEntries(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  if (file.size > 512 * 1024) {
+    toast.error('文件不能超过 512 KiB')
+    return
+  }
+  const draft = form.value
+  try {
+    draft.entries = await file.text()
+  } catch {
+    toast.error('无法读取文件，请直接粘贴')
+  }
+}
 const resume = ref<{ kind: string; fields: any }>()
 function exitName(id: string) {
   return id ? exits.value.find((e) => e.id === id)?.name || '落地不可用' : '服务器直连'
@@ -194,6 +263,8 @@ function go(i: number) {
   page.value = i
   menu.value = false
   selected.value = []
+  exitPicked.value = []
+  exitFilter.value = ''
   search.value = ''
   filter.value = ''
   window.scrollTo(0, 0)
@@ -229,6 +300,7 @@ async function load(s = sid.value) {
       if (d.selected !== sid.value) selected.value = []
       sid.value = d.selected || ''
       data.value = d
+      exitPicked.value = exitPicked.value.filter((id) => d.exits?.some((e: any) => e.id === id))
       offline.value = false
     }
   } catch (e: any) {
@@ -289,6 +361,7 @@ function close() {
   modal.value = ''
   form.value = {}
   ports.value = []
+  allocation.value = undefined
   cmd.value = ''
   qr.value = ''
   error.value = ''
@@ -322,6 +395,8 @@ function open(kind: string, row: any = {}) {
     site_port: 443,
     monthly: false,
     exit_id: kind === 'bind-exit' ? '__choose' : '',
+    passed_only: false,
+    exit_pool: [],
     customer: '',
     price: 0,
     name: kind === 'create' ? server.value?.name : '',
@@ -410,6 +485,15 @@ function applyTemplate(v: string) {
 }
 function fields() {
   const f = { ...form.value }
+  if (modal.value === 'import-socks') return { name: f.name, entries: f.entries }
+  if (modal.value === 'create' && f.exit_id === '__unique') {
+    f.one_to_one = true
+    f.exit_id = ''
+    f.exit_plan = ports.value.length ? allocation.value?.digest : ''
+  } else {
+    delete f.passed_only
+    delete f.exit_pool
+  }
   if (modal.value === 'assign' && f.customer === '__remove') f.customer = ''
   if (modal.value === 'socks') {
     const { id, name, host, port, user, password } = f
@@ -444,11 +528,20 @@ async function submit() {
     }
     if (op === 'create' && !ports.value.length) {
       const result = await api('preview', f)
+      allocation.value = result.allocation
       ports.value = result.ports
       return
     }
     const result = await api(op, { ...f, ports: ports.value })
     if (!result) return
+    if (op === 'import-socks') {
+      close()
+      exitFilter.value = ''
+      await load()
+      exitPicked.value = result.ids
+      toast.success('已导入 ' + result.ids.length + ' 条，跳过重复 ' + result.skipped + ' 条')
+      return
+    }
     if (op === 'socks' && resume.value) {
       await load()
       dismiss(result.id)
@@ -642,9 +735,12 @@ function stateClass(t: string) {
           >
             <Plus />批量创建节点
           </button>
-          <button v-if="page === 3 && server && data.admin" class="primary" @click="open('socks')">
-            <Plus />添加落地
-          </button>
+          <template v-if="page === 3 && server && data.admin">
+            <button @click="open('socks')"><Plus />添加落地</button>
+            <button class="primary" @click="open('import-socks', { name: '落地', entries: '' })">
+              <Layers />批量导入
+            </button>
+          </template>
           <button v-if="page === 5" class="primary" @click="open('subscription')">
             <Plus />新建订阅
           </button>
@@ -931,28 +1027,103 @@ function stateClass(t: string) {
             <Server />请先添加服务器<button @click="go(1)">服务器管理</button>
           </article>
           <template v-else>
-            <div class="notice" v-if="server.registered && !server.routing">
-              此服务器尚未启用落地功能。请在节点服务器执行
+            <div class="notice" v-if="server.registered && !server.exit_checks">
+              批量检测需要新版 Agent。请先更新主控，再在节点服务器执行
               <code>sudo bash /opt/nodeproxy/update.sh</code>，等待重新上线。
             </div>
             <article>
               <h3>
-                {{ server.name }} <small>{{ exits.length }} 个落地</small>
+                {{ server.name }}
+                <small
+                  >共 {{ exits.length }} 个落地 ·
+                  {{ exits.filter((e) => health(e) === 'passed').length }} 个可用 ·
+                  {{ exits.filter((e) => !e.count).length }} 个空闲</small
+                >
                 <button class="text" @click="go(2)">前往节点管理 <ChevronRight /></button>
               </h3>
-              <div v-if="exits.length" class="table">
+              <div v-if="exits.length" class="toolbar tools">
+                <select v-model="exitFilter" aria-label="筛选落地">
+                  <option value="">全部落地</option>
+                  <option value="free">未绑定</option>
+                  <option v-for="(title, key) in healthLabels" :value="key">{{ title }}</option>
+                </select>
+                <small>{{
+                  exitPicked.length ? '已选 ' + exitPicked.length + ' 条' : '可勾选多条操作'
+                }}</small>
+                <div class="fill"></div>
+                <button
+                  v-if="data.admin"
+                  :disabled="
+                    busy ||
+                    !!testing ||
+                    !server.online ||
+                    !server.exit_checks ||
+                    !exitRows.length ||
+                    (exitPicked.length || exitRows.length) > 500
+                  "
+                  @click="checkExits(exitPicked.length ? exitPicked : exitRows.map((e) => e.id))"
+                >
+                  <Activity />{{
+                    testing
+                      ? '检测中 · 剩余 ' + testing
+                      : exitPicked.length
+                        ? '检测所选 (' + exitPicked.length + ')'
+                        : exitFilter
+                          ? '检测筛选结果'
+                          : '批量检测'
+                  }}
+                </button>
+                <button
+                  class="primary"
+                  :disabled="
+                    busy ||
+                    selectedExits.some((e) => e.checking) ||
+                    !availablePicked.length ||
+                    !server.online ||
+                    !server.routing ||
+                    !!server.error
+                  "
+                  @click="createFromExits"
+                >
+                  <Network />一对一创建{{
+                    availablePicked.length ? ' (' + Math.min(availablePicked.length, 100) + ')' : ''
+                  }}
+                </button>
+              </div>
+              <div v-if="exitRows.length" class="table">
                 <table>
                   <thead>
                     <tr>
+                      <th>
+                        <input
+                          type="checkbox"
+                          aria-label="选择全部落地"
+                          :checked="exitRows.every((e) => exitPicked.includes(e.id))"
+                          @change="
+                            exitPicked = ($event.target as HTMLInputElement).checked
+                              ? exitRows.map((e) => e.id)
+                              : []
+                          "
+                        />
+                      </th>
                       <th>落地名称</th>
                       <th v-if="data.admin">地址</th>
                       <th v-if="data.admin">认证方式</th>
+                      <th>检测结果</th>
                       <th>绑定节点</th>
                       <th v-if="data.admin">操作</th>
                     </tr>
                   </thead>
                   <tbody>
-                    <tr v-for="e in exits" :key="e.id">
+                    <tr v-for="e in exitRows" :key="e.id">
+                      <td>
+                        <input
+                          type="checkbox"
+                          :aria-label="'选择 ' + e.name"
+                          v-model="exitPicked"
+                          :value="e.id"
+                        />
+                      </td>
                       <td>
                         <strong>{{ e.name }}</strong
                         ><small>SOCKS5</small>
@@ -961,9 +1132,29 @@ function stateClass(t: string) {
                         {{ e.host.includes(':') ? '[' + e.host + ']' : e.host }}:{{ e.port }}
                       </td>
                       <td v-if="data.admin">{{ e.user ? '用户名和密码' : '免认证' }}</td>
+                      <td>
+                        <span
+                          class="badge"
+                          :class="{
+                            ok: health(e) === 'passed',
+                            bad: ['failed', 'timeout'].includes(health(e)),
+                          }"
+                          >{{ healthLabels[health(e)] }}</span
+                        >
+                        <small v-if="e.health"
+                          >{{ e.health.ms }} ms · {{ date(e.health.at) }}</small
+                        >
+                      </td>
                       <td>{{ e.count }} 条</td>
                       <td v-if="data.admin">
                         <div class="tools">
+                          <button
+                            class="text"
+                            :disabled="busy || !!testing || !server.online || !server.exit_checks"
+                            @click="checkExits([e.id])"
+                          >
+                            检测
+                          </button>
                           <button class="text" @click="open('socks', e)">编辑</button>
                           <button
                             class="text danger"
@@ -979,10 +1170,13 @@ function stateClass(t: string) {
                   </tbody>
                 </table>
               </div>
-              <div class="empty" v-else><Route />当前服务器还没有 SOCKS5 落地</div>
+              <div class="empty" v-else>
+                <Route />{{ exits.length ? '没有符合条件的落地' : '当前服务器还没有 SOCKS5 落地' }}
+              </div>
               <div class="pad">
                 <p>
-                  在「批量创建节点」选择落地，或选中已有节点后使用「更换落地」。未绑定的节点使用服务器直连。
+                  检测由节点服务器通过落地访问主控健康检查地址，每批最多 500
+                  条。选择空闲落地后可按导入顺序一对一创建，单次最多 100 条。
                 </p>
               </div>
             </article>
@@ -1207,9 +1401,17 @@ function stateClass(t: string) {
           <div
             class="full note"
             v-if="
-              ['create', 'edit', 'ssh', 'renew', 'assign', 'ticket', 'socks', 'bind-exit'].includes(
-                modal,
-              )
+              [
+                'create',
+                'edit',
+                'ssh',
+                'renew',
+                'assign',
+                'ticket',
+                'socks',
+                'bind-exit',
+                'import-socks',
+              ].includes(modal)
             "
           >
             <Server />{{ server.name }}　{{ server.host }}
@@ -1393,12 +1595,30 @@ function stateClass(t: string) {
             <div class="full">
               <h3>将创建 {{ ports.length }} 条独立节点</h3>
               <p>借用站点　{{ form.site || 'www.apple.com' }}:{{ form.site_port }}</p>
-              <p>出站方式　{{ exitName(form.exit_id) }}</p>
+              <p>出站方式　{{ allocation ? 'SOCKS5 一对一绑定' : exitName(form.exit_id) }}</p>
               <p>
                 跳过
                 {{ ports.at(-1)! - form.start + 1 - ports.length }} 个已占用端口，确认后立即启用。
               </p>
-              <div class="chips">
+              <div v-if="allocation" class="table">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>顺序</th>
+                      <th>端口</th>
+                      <th>SOCKS5 落地</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(port, i) in ports" :key="port">
+                      <td>{{ i + 1 }}</td>
+                      <td class="mono">{{ port }}</td>
+                      <td>{{ allocation.names[i] }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else class="chips">
                 <span v-for="p in ports">{{ p }}</span>
               </div>
             </div>
@@ -1428,6 +1648,33 @@ function stateClass(t: string) {
           <label v-if="modal === 'subscription'" class="full"
             >订阅名称<input required v-model.trim="form.name"
           /></label>
+          <template v-if="modal === 'import-socks'">
+            <label class="full"
+              >名称前缀<input v-model.trim="form.name" placeholder="落地"
+            /></label>
+            <label class="full"
+              >导入文本文件（可选）<input
+                type="file"
+                accept=".txt,text/plain"
+                @change="readEntries"
+            /></label>
+            <label class="full"
+              >每行一条，格式为 IP:端口:账号:密码
+              <textarea
+                v-model="form.entries"
+                rows="9"
+                class="mono"
+                required
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="粘贴落地列表，免认证时使用 IP:端口::"
+              ></textarea>
+            </label>
+            <small class="full"
+              >已填写 {{ importedCount }} / 500 条。IPv6
+              地址请加方括号。按行自动编号，重复记录跳过。密码冲突或格式错误时整批暂不写入。</small
+            >
+          </template>
           <template v-if="modal === 'socks'">
             <label class="full"
               >落地名称<input required v-model.trim="form.name" placeholder="例如 东京出口 01"
@@ -1471,11 +1718,24 @@ function stateClass(t: string) {
                     请选择出站方式
                   </option>
                   <option value="">服务器直连（不绑定）</option>
+                  <option v-if="modal === 'create'" value="__unique">
+                    一对一绑定（按导入顺序）
+                  </option>
                   <option v-for="e in exits" :key="e.id" :value="e.id">{{ e.name }}</option>
                 </select></label
               >
               <button v-if="data.admin" type="button" @click="addExit"><Plus />添加落地</button>
             </div>
+            <template v-if="modal === 'create' && form.exit_id === '__unique'">
+              <label class="full line"
+                ><input type="checkbox" v-model="form.passed_only" />只使用检测通过的落地</label
+              >
+              <div class="full" :class="availableCount < form.count ? 'danger' : 'note'">
+                {{ form.exit_pool.length ? '所选落地' : '当前服务器' }}中有
+                {{ availableCount }} 个符合条件，需
+                {{ form.count }} 个。自动跳过已绑定、检测中和检测失败的落地。
+              </div>
+            </template>
             <small v-if="modal === 'bind-exit'" class="full"
               >将更改选中的 {{ form.ids.length }} 条节点，原链接和二维码保持不变。</small
             >
@@ -1549,6 +1809,11 @@ function stateClass(t: string) {
             class="primary"
             :disabled="
               busy ||
+              (modal === 'import-socks' && (importedCount < 1 || importedCount > 500)) ||
+              (modal === 'create' &&
+                !ports.length &&
+                form.exit_id === '__unique' &&
+                availableCount < form.count) ||
               form.exit_id === '__choose' ||
               (modal === 'ssh' && (!form.pin || !form.accept))
             "
@@ -1560,9 +1825,11 @@ function stateClass(t: string) {
                   ? ports.length
                     ? '确认创建'
                     : '检测并预览端口'
-                  : modal === 'ssh'
-                    ? '开始安装'
-                    : '确认保存'
+                  : modal === 'import-socks'
+                    ? '确认导入'
+                    : modal === 'ssh'
+                      ? '开始安装'
+                      : '确认保存'
             }}
           </button>
         </footer>

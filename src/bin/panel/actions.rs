@@ -27,6 +27,11 @@ pub struct Input {
     monthly: bool,
     customer: String,
     exit_id: Option<String>,
+    entries: String,
+    one_to_one: bool,
+    passed_only: bool,
+    exit_pool: Vec<String>,
+    exit_plan: String,
     price: i64,
     port: u16,
     user: String,
@@ -97,9 +102,18 @@ fn save_exit(app: &App, s: &mut Server, v: &Input) -> Result<String> {
         })
         .map(|e| e.revision.clone())
         .unwrap_or_else(id);
+    let order = s
+        .exits
+        .get(&key)
+        .map(|e| e.order)
+        .unwrap_or_else(|| s.next_exit_order());
+    if s.exits.get(&key).is_some_and(|e| e.revision != revision) {
+        s.clear_health(&key);
+    }
     s.exits.insert(
         key.clone(),
         Socks5 {
+            order,
             name: name.into(),
             host,
             port: v.port,
@@ -362,6 +376,18 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
             .await?;
         return Ok(ok);
     }
+    if op == "import-socks" {
+        ensure!(admin, "仅管理员可导入 SOCKS5 落地");
+        let (ids, skipped) = exits::import(&mut s, &v.entries, &v.name, a.dev())?;
+        let detail = format!("新增 {} 条，跳过重复 {} 条", ids.len(), skipped);
+        a.commit(&mut d, Some(s), None, Some((&user, op, &detail)))
+            .await?;
+        return Ok(json!({"ids":ids,"skipped":skipped}));
+    }
+    if op == "check-exits" {
+        ensure!(admin, "仅管理员可检测 SOCKS5 落地");
+        return exits::start(a, &mut d, s, &user, v.ids).await;
+    }
     if matches!(op, "socks" | "remove-socks") {
         ensure!(admin, "仅管理员可管理 SOCKS5 落地");
         let key = if op == "socks" {
@@ -372,6 +398,7 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
                 "请先更换或解除已绑定节点的落地"
             );
             s.exits.remove(&v.id).context("落地不存在")?;
+            s.clear_health(&v.id);
             v.id.clone()
         };
         let items: Vec<_> = s
@@ -411,6 +438,10 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
     }
     let mut items = Vec::new();
     let mut meta = None;
+    ensure!(
+        !v.one_to_one || matches!(op, "preview" | "create"),
+        "一对一绑定仅适用于批量创建"
+    );
     if matches!(op, "preview" | "create" | "edit") {
         let edit = op == "edit";
         let site = normalize_site(&v.site)?;
@@ -425,6 +456,24 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
                 && v.price >= 0,
             "请核对创建数量、端口范围、售价和借用站点端口"
         );
+        let plan = if v.one_to_one {
+            ensure!(
+                v.exit_id.as_deref().unwrap_or_default().is_empty(),
+                "不可同时指定共享落地"
+            );
+            let plan = exits::plan(&s, count, &v.exit_pool, v.passed_only)?;
+            ensure!(
+                op == "preview" || plan.digest == v.exit_plan,
+                "落地或检测结果已变化，请重新预览"
+            );
+            Some(plan)
+        } else {
+            ensure!(
+                v.exit_plan.is_empty() && v.exit_pool.is_empty() && !v.passed_only,
+                "请核对落地绑定方式"
+            );
+            None
+        };
         let old = s.lines.iter().find(|l| l.id == v.id).cloned();
         if edit {
             ensure!(old.is_some(), "节点不存在")
@@ -469,7 +518,7 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
             "节点预检结果无效"
         );
         if op == "preview" {
-            return Ok(json!({"ports":ports,"site":site}));
+            return Ok(json!({"ports":ports,"site":site,"allocation":plan}));
         }
         ensure!(edit || ports == v.ports, "端口占用已改变，请重新预览");
         d = a.data.lock().await;
@@ -479,8 +528,14 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
             s.rev == rev && s.lo <= start && s.hi >= *ports.last().unwrap(),
             "配置已改变，请重新预览"
         );
+        if let Some(expected) = &plan {
+            ensure!(
+                exits::plan(&s, count, &v.exit_pool, v.passed_only)?.digest == expected.digest,
+                "落地已变化，请重新预览"
+            );
+        }
         let mut seq = 1;
-        for port in ports {
+        for (index, port) in ports.into_iter().enumerate() {
             let mut l = if edit {
                 s.lines
                     .iter()
@@ -508,7 +563,9 @@ async fn apply(a: &App, user: String, admin: bool, mut v: Input) -> Result<Value
             l.quota = v.quota;
             l.note = v.note.clone();
             l.price = v.price;
-            if let Some(exit) = &v.exit_id {
+            if let Some(plan) = &plan {
+                l.exit_id = plan.ids[index].clone();
+            } else if let Some(exit) = &v.exit_id {
                 l.exit_id = exit.clone();
             }
             l.expires = if edit {
